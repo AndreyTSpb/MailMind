@@ -23,8 +23,14 @@ import ru.mailmind.app.data.CategoryCount
 import ru.mailmind.app.data.FolderEntity
 import ru.mailmind.app.data.MessageEntity
 import ru.mailmind.app.mail.MailErrors
+import ru.mailmind.app.model.FolderRole
 import ru.mailmind.app.model.MailCategory
 import ru.mailmind.app.repository.MailRepository
+
+data class UndoDeleteRequest(
+    val messageId: Long,
+    val originalFolder: String,
+)
 
 private data class AccountSelection(
     val accounts: List<AccountEntity>,
@@ -75,6 +81,9 @@ class MailViewModel(private val container: AppContainer) : ViewModel() {
 
     private val _events = MutableSharedFlow<String>(extraBufferCapacity = 2)
     val events: SharedFlow<String> = _events
+    private val _undoRequests = MutableSharedFlow<UndoDeleteRequest>(extraBufferCapacity = 4)
+    val undoRequests: SharedFlow<UndoDeleteRequest> = _undoRequests
+    private val deletingIds = mutableSetOf<Long>()
 
     val folders: StateFlow<List<FolderEntity>> = activeAccount
         .map { it?.id }
@@ -178,6 +187,73 @@ class MailViewModel(private val container: AppContainer) : ViewModel() {
             includeFolders = true,
             notifyNew = folder == MailRepository.INBOX,
         )
+    }
+
+    /**
+     * Удаляет письмо из списка. В обычной папке оно перемещается в «Корзину» с
+     * возможностью вернуть; в «Корзине» — удаляется с сервера безвозвратно.
+     */
+    fun deleteFromList(messageId: Long) {
+        if (!deletingIds.add(messageId)) return
+        viewModelScope.launch {
+            try {
+                val message = mailRepository.getMessage(messageId)
+                if (message == null) {
+                    _events.tryEmit("Письмо не найдено.")
+                    return@launch
+                }
+                val trashName = container.database.folderDao()
+                    .getByRole(message.accountId, FolderRole.TRASH.key)
+                    ?.name
+                val permanent = trashName != null && message.folder == trashName
+                val result = mailRepository.deleteMessage(message.accountId, messageId)
+                if (result.isSuccess) {
+                    if (permanent) {
+                        _events.tryEmit("Письмо удалено навсегда.")
+                    } else {
+                        _undoRequests.tryEmit(UndoDeleteRequest(messageId, message.folder))
+                    }
+                } else {
+                    _events.tryEmit(
+                        result.exceptionOrNull()?.message ?: "Не удалось удалить письмо.",
+                    )
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                _events.tryEmit(MailErrors.userMessage(e))
+            } finally {
+                deletingIds.remove(messageId)
+            }
+        }
+    }
+
+    /** Возвращает письмо из «Корзины» в исходную папку по действию «Вернуть». */
+    fun undoDelete(messageId: Long, originalFolder: String) {
+        if (!deletingIds.add(messageId)) return
+        viewModelScope.launch {
+            try {
+                val message = mailRepository.getMessage(messageId)
+                if (message == null) {
+                    _events.tryEmit("Письмо уже удалено.")
+                    return@launch
+                }
+                val result = mailRepository.moveMessage(message.accountId, messageId, originalFolder)
+                if (result.isSuccess) {
+                    _events.tryEmit("Письмо возвращено.")
+                } else {
+                    _events.tryEmit(
+                        result.exceptionOrNull()?.message ?: "Не удалось вернуть письмо.",
+                    )
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                _events.tryEmit(MailErrors.userMessage(e))
+            } finally {
+                deletingIds.remove(messageId)
+            }
+        }
     }
 
     fun selectFolder(folderName: String) {

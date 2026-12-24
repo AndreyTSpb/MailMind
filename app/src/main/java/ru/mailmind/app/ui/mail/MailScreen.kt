@@ -3,7 +3,8 @@
 package ru.mailmind.app.ui.mail
 
 import androidx.compose.foundation.background
-import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -38,6 +39,7 @@ import androidx.compose.material.icons.filled.Send
 import androidx.compose.material.icons.filled.Star
 import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.DrawerValue
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
@@ -54,21 +56,33 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.SnackbarDuration
+import androidx.compose.material3.SnackbarResult
 import androidx.compose.material3.Surface
+import androidx.compose.material3.SwipeToDismissBox
+import androidx.compose.material3.SwipeToDismissBoxValue
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.rememberDrawerState
+import androidx.compose.material3.rememberSwipeToDismissBoxState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.input.pointer.changedToUpIgnoreConsumed
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.semantics.onClick
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -113,13 +127,27 @@ fun MailScreen(
     val drawerState = rememberDrawerState(DrawerValue.Closed)
     val scope = rememberCoroutineScope()
     val snackbarHostState = remember { SnackbarHostState() }
+    var messageToDeletePermanently by remember { mutableStateOf<MessageEntity?>(null) }
 
     LaunchedEffect(Unit) {
         viewModel.events.collect { snackbarHostState.showSnackbar(it) }
     }
+    LaunchedEffect(Unit) {
+        viewModel.undoRequests.collect { request ->
+            val result = snackbarHostState.showSnackbar(
+                message = "Письмо перемещено в «Корзину»",
+                actionLabel = "Вернуть",
+                duration = SnackbarDuration.Long,
+            )
+            if (result == SnackbarResult.ActionPerformed) {
+                viewModel.undoDelete(request.messageId, request.originalFolder)
+            }
+        }
+    }
 
     val selectedFolderEntity = folders.firstOrNull { it.name == selectedFolder }
     val isDraftFolder = selectedFolderEntity?.roleEnum == FolderRole.DRAFTS
+    val isTrashFolder = selectedFolderEntity?.roleEnum == FolderRole.TRASH
     val title = selectedFolderEntity?.let { folderDisplayName(it) }
         ?: if (selectedFolder == MailRepository.INBOX) {
             FolderRole.INBOX.title
@@ -281,11 +309,19 @@ fun MailScreen(
                         contentPadding = PaddingValues(bottom = 96.dp),
                     ) {
                         items(messages, key = { it.id }) { message ->
-                            MessageRow(
+                            SwipeableMessageRow(
                                 message = message,
+                                isTrashFolder = isTrashFolder,
                                 onClick = {
                                     if (isDraftFolder) onEditDraft(message.id)
                                     else onOpenMessage(message.id)
+                                },
+                                onDelete = {
+                                    if (isTrashFolder) {
+                                        messageToDeletePermanently = message
+                                    } else {
+                                        viewModel.deleteFromList(message.id)
+                                    }
                                 },
                             )
                             HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
@@ -294,6 +330,33 @@ fun MailScreen(
                 }
             }
         }
+    }
+
+    messageToDeletePermanently?.let { message ->
+        AlertDialog(
+            onDismissRequest = { messageToDeletePermanently = null },
+            title = { Text("Удалить письмо навсегда?") },
+            text = {
+                Text(
+                    "Письмо уже находится в «Корзине». Оно будет удалено с сервера " +
+                        "без возможности восстановления.",
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        val id = message.id
+                        messageToDeletePermanently = null
+                        viewModel.deleteFromList(id)
+                    },
+                ) {
+                    Text("Удалить навсегда", color = MaterialTheme.colorScheme.error)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { messageToDeletePermanently = null }) { Text("Отмена") }
+            },
+        )
     }
 }
 
@@ -465,20 +528,76 @@ private fun PendingCard(count: Int, onOpenAgent: () -> Unit) {
 }
 
 @Composable
+private fun SwipeableMessageRow(
+    message: MessageEntity,
+    isTrashFolder: Boolean,
+    onClick: () -> Unit,
+    onDelete: () -> Unit,
+) {
+    val currentOnDelete by rememberUpdatedState(onDelete)
+    val dismissState = rememberSwipeToDismissBoxState(
+        confirmValueChange = { value ->
+            if (value == SwipeToDismissBoxValue.EndToStart) {
+                // remember-состояние строки может пережить смену папки, поэтому
+                // всегда читаем актуальный обработчик (важно для подтверждения в «Корзине»).
+                currentOnDelete()
+                // Строка не должна «зависнуть» сдвинутой, если сервер вернёт ошибку.
+                // После успешного удаления она исчезнет из LazyColumn сама.
+                false
+            } else {
+                true
+            }
+        },
+    )
+    SwipeToDismissBox(
+        state = dismissState,
+        enableDismissFromStartToEnd = false,
+        backgroundContent = {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(MaterialTheme.colorScheme.errorContainer)
+                    .padding(horizontal = 20.dp),
+                contentAlignment = Alignment.CenterEnd,
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Text(
+                        text = if (isTrashFolder) "Удалить навсегда" else "Удалить",
+                        style = MaterialTheme.typography.labelLarge,
+                        color = MaterialTheme.colorScheme.onErrorContainer,
+                    )
+                    Icon(
+                        imageVector = Icons.Filled.Delete,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.onErrorContainer,
+                    )
+                }
+            }
+        },
+    ) {
+        MessageRow(message = message, onClick = onClick)
+    }
+}
+
+@Composable
 private fun MessageRow(message: MessageEntity, onClick: () -> Unit) {
     val unread = !message.isSeen
     val category = message.categoryEnum
     Row(
         modifier = Modifier
             .fillMaxWidth()
+            .background(MaterialTheme.colorScheme.surface)
             .background(
                 if (unread) {
                     MaterialTheme.colorScheme.primary.copy(alpha = 0.05f)
                 } else {
-                    MaterialTheme.colorScheme.surface
+                    Color.Transparent
                 },
             )
-            .clickable(onClick = onClick)
+            .mailRowTap(onClick)
             .padding(horizontal = 16.dp, vertical = 12.dp),
         horizontalArrangement = Arrangement.spacedBy(10.dp),
     ) {
@@ -572,6 +691,33 @@ private fun MessageRow(message: MessageEntity, onClick: () -> Unit) {
         }
     }
 }
+
+/**
+ * Обрабатывает короткий тап, но не превращает горизонтальный свайп в открытие
+ * письма: стандартный clickable в этой версии Compose срабатывал после свайпа.
+ */
+private fun Modifier.mailRowTap(onTap: () -> Unit): Modifier = this
+    .semantics { onClick(label = "Открыть письмо") { onTap(); true } }
+    .pointerInput(onTap) {
+        awaitEachGesture {
+            val down = awaitFirstDown(requireUnconsumed = false)
+            var moved = false
+            var up = false
+            while (true) {
+                val event = awaitPointerEvent()
+                val change = event.changes.firstOrNull { it.id == down.id } ?: break
+                if ((change.position - down.position).getDistance() > viewConfiguration.touchSlop) {
+                    moved = true
+                }
+                val isUp = change.changedToUpIgnoreConsumed()
+                if (isUp || !change.pressed) {
+                    up = isUp
+                    break
+                }
+            }
+            if (up && !moved) onTap()
+        }
+    }
 
 private fun folderIcon(folder: FolderEntity): ImageVector = when (folder.roleEnum) {
     FolderRole.INBOX -> Icons.Filled.Email
