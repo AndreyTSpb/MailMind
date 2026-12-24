@@ -1,6 +1,7 @@
 package ru.mailmind.app.repository
 
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -10,6 +11,7 @@ import ru.mailmind.app.data.FolderDao
 import ru.mailmind.app.data.FolderEntity
 import ru.mailmind.app.data.MessageDao
 import ru.mailmind.app.data.MessageEntity
+import ru.mailmind.app.mail.BatchMoveData
 import ru.mailmind.app.mail.FolderSnapshot
 import ru.mailmind.app.mail.IncomingMessage
 import ru.mailmind.app.mail.MailErrors
@@ -24,6 +26,17 @@ data class SyncOutcome(
     val folderName: String,
     val newMessages: List<MessageEntity>,
     val unreadCount: Int,
+)
+
+data class BatchMoveOutcome(
+    val moved: Int,
+    val missing: Int,
+)
+
+data class DraftSaveResult(
+    val id: Long,
+    val uid: Long,
+    val folder: String,
 )
 
 class MailRepository(
@@ -46,6 +59,11 @@ class MailRepository(
         messageDao.observeMessages(accountId, folder, category, query.lowercase(), limit)
 
     fun observeMessage(id: Long): Flow<MessageEntity?> = messageDao.observeById(id)
+
+    suspend fun getMessage(id: Long): MessageEntity? = messageDao.getById(id)
+
+    suspend fun findMessageByMessageId(accountId: Long, messageId: String): MessageEntity? =
+        messageDao.getByMessageId(accountId, messageId)
 
     fun observeCategoryCounts(accountId: Long, folder: String): Flow<List<CategoryCount>> =
         messageDao.observeCategoryCounts(accountId, folder)
@@ -263,6 +281,110 @@ class MailRepository(
         }
     }
 
+    /**
+     * Пакетный перенос: все письма одной исходной папки в целевую за одно
+     * IMAP-подключение. При кратковременном обрыве делается одна повторная попытка.
+     */
+    suspend fun moveMessages(
+        accountId: Long,
+        messageIds: List<Long>,
+        targetFolder: String,
+    ): Result<BatchMoveOutcome> {
+        return try {
+            val messages = messageDao.getByIds(messageIds.distinct())
+                .filter { it.folder != targetFolder }
+            if (messages.isEmpty()) {
+                return Result.success(BatchMoveOutcome(0, 0))
+            }
+            val account = accountRepository.getAccount(accountId)
+                ?: throw MailException("Почтовый ящик не найден. Добавьте его заново.")
+            val password = accountRepository.password(accountId)
+                ?: throw MailException(
+                    "Пароль от ящика не найден в защищённом хранилище. Добавьте ящик заново.",
+                )
+            var moved = 0
+            var missing = 0
+            for ((sourceFolder, group) in messages.groupBy { it.folder }) {
+                val batch = moveBatchWithRetry(
+                    account = account,
+                    password = password,
+                    sourceFolder = sourceFolder,
+                    targetFolder = targetFolder,
+                    uids = group.map { it.uid },
+                )
+                for (message in group) {
+                    val sourceUid = message.uid
+                    if (batch.movedUids.containsKey(sourceUid)) {
+                        val newUid = batch.movedUids[sourceUid]
+                        if (newUid != null && newUid > 0) {
+                            messageDao.updateFolderAndUid(message.id, targetFolder, newUid)
+                        } else {
+                            // Сервер не сообщил UID. Убираем устаревшую запись; письмо
+                            // появится при следующей синхронизации целевой папки.
+                            messageDao.deleteById(message.id)
+                        }
+                        moved += 1
+                    } else if (sourceUid in batch.missingUids) {
+                        // Письмо уже нет в источнике (например, предыдущая попытка
+                        // успела его перенести, но соединение оборвалось).
+                        messageDao.deleteById(message.id)
+                        missing += 1
+                    }
+                }
+                ensureLocalFolder(accountId, targetFolder)
+            }
+            Result.success(BatchMoveOutcome(moved, missing))
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            val friendly = MailErrors.userMessage(e)
+            Result.failure(if (e is MailException) e else MailException(friendly, e))
+        }
+    }
+
+    private suspend fun moveBatchWithRetry(
+        account: AccountEntity,
+        password: String,
+        sourceFolder: String,
+        targetFolder: String,
+        uids: List<Long>,
+    ): BatchMoveData {
+        var attempt = 0
+        while (true) {
+            attempt += 1
+            try {
+                return mailService.moveMessages(
+                    connection = account.toConnection(),
+                    password = password,
+                    sourceFolder = sourceFolder,
+                    targetFolder = targetFolder,
+                    uids = uids,
+                )
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                if (attempt >= 2 || !MailErrors.isTransientConnectionError(e)) throw e
+                delay(RETRY_DELAY_MS)
+            }
+        }
+    }
+
+    private suspend fun ensureLocalFolder(accountId: Long, folderName: String) {
+        if (folderDao.getFolder(accountId, folderName) != null) return
+        folderDao.upsert(
+            FolderEntity(
+                accountId = accountId,
+                name = folderName,
+                role = if (folderName.equals(INBOX, ignoreCase = true)) {
+                    FolderRole.INBOX.key
+                } else {
+                    FolderRole.CUSTOM.key
+                },
+                updatedAt = System.currentTimeMillis(),
+            ),
+        )
+    }
+
     suspend fun deleteMessage(accountId: Long, messageId: Long): Result<Unit> {
         val message = messageDao.getById(messageId)
             ?: return Result.failure(MailException("Письмо не найдено."))
@@ -299,6 +421,115 @@ class MailRepository(
             body = body,
             inReplyTo = inReplyTo,
         )
+    }
+
+    /**
+     * Сохраняет черновик на сервере в папке «Черновики» и синхронизирует
+     * локальную запись. Старая версия на сервере заменяется новой.
+     */
+    suspend fun saveDraft(
+        accountId: Long,
+        existingDraftId: Long?,
+        messageId: String,
+        to: String,
+        subject: String,
+        body: String,
+        inReplyTo: String?,
+    ): Result<DraftSaveResult> = mailResult(accountId) { account, password ->
+        val existingRow = existingDraftId
+            ?.let { messageDao.getById(it) }
+            ?.takeIf { it.accountId == accountId }
+        val folder = existingRow
+            ?.let { folderDao.getFolder(accountId, it.folder) }
+            ?.takeIf { it.roleEnum == FolderRole.DRAFTS }
+            ?: folderDao.getByRole(accountId, FolderRole.DRAFTS.key)
+            ?: throw MailException(
+                "В ящике не найдена папка «Черновики». Обновите список папок и повторите.",
+            )
+        val existing = existingRow?.takeIf { it.folder == folder.name }
+        val saved = mailService.saveDraft(
+            connection = account.toConnection(),
+            password = password,
+            folderName = folder.name,
+            oldUid = existing?.uid,
+            messageId = messageId,
+            to = to,
+            subject = subject,
+            body = body,
+            inReplyTo = inReplyTo,
+        )
+        val now = System.currentTimeMillis()
+        val cleanSubject = subject.trim()
+        val cleanTo = to.trim()
+        val snippet = TextProcessing.makeSnippet(body, cleanSubject)
+        val base = existing ?: MessageEntity(
+            accountId = accountId,
+            folder = folder.name,
+            uid = saved.uid,
+            messageId = messageId,
+        )
+        val updated = base.copy(
+            folder = folder.name,
+            uid = saved.uid,
+            messageId = messageId,
+            threadKey = inReplyTo?.takeIf { it.isNotBlank() } ?: messageId,
+            fromName = account.displayName,
+            fromAddress = account.email,
+            to = cleanTo,
+            cc = "",
+            subject = cleanSubject,
+            snippet = snippet,
+            bodyText = body,
+            searchText = TextProcessing.makeSearchText(
+                account.displayName,
+                account.email,
+                cleanSubject,
+                snippet,
+                body,
+            ),
+            receivedAt = now,
+            size = body.toByteArray(Charsets.UTF_8).size.toLong(),
+            isSeen = true,
+            isFlagged = false,
+            hasAttachments = false,
+            attachments = "",
+            category = null,
+            importance = 0,
+            needsReply = false,
+            summary = null,
+            reason = null,
+            confidence = null,
+            classifiedAt = null,
+            classificationSource = null,
+        )
+        val id = if (existing == null) {
+            messageDao.insert(updated)
+        } else {
+            messageDao.update(updated)
+            existing.id
+        }
+        DraftSaveResult(id = id, uid = saved.uid, folder = folder.name)
+    }
+
+    /** Удаляет черновик с сервера и из локальной базы. */
+    suspend fun deleteDraft(accountId: Long, messageId: Long): Result<Unit> {
+        val message = messageDao.getById(messageId) ?: return Result.success(Unit)
+        if (message.accountId != accountId) {
+            return Result.failure(MailException("Черновик не найден."))
+        }
+        val isDraft = folderDao.getFolder(accountId, message.folder)?.roleEnum == FolderRole.DRAFTS
+        if (!isDraft) {
+            return Result.failure(MailException("Это письмо не является черновиком."))
+        }
+        return mailResult(accountId) { account, password ->
+            mailService.deleteDraft(
+                connection = account.toConnection(),
+                password = password,
+                folderName = message.folder,
+                uid = message.uid,
+            )
+            messageDao.deleteById(message.id)
+        }
     }
 
     private suspend fun <T> mailResult(
@@ -376,5 +607,6 @@ class MailRepository(
     companion object {
         const val INBOX = "INBOX"
         const val SYNC_LIMIT = 40
+        private const val RETRY_DELAY_MS = 1_500L
     }
 }

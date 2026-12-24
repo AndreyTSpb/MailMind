@@ -12,7 +12,8 @@ import javax.crypto.SecretKey
 import javax.crypto.spec.GCMParameterSpec
 
 object SecretKeys {
-    const val AI_API_KEY = "ai_api_key"
+    const val LEGACY_AI_API_KEY = "ai_api_key"
+    fun aiApiKey(presetId: String): String = "ai_api_key_$presetId"
     fun accountPassword(accountId: Long): String = "account_password_$accountId"
 }
 

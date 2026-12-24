@@ -35,6 +35,12 @@ class SyncCoordinator(
             folderName = folderName,
             includeFolders = includeFolders,
         )
+        val shouldNotify = notify && settings.notificationsEnabled() && outcome.newMessages.isNotEmpty()
+        val onlyImportant = settings.notifyOnlyImportant()
+        if (shouldNotify && !onlyImportant) {
+            // Не ждём ИИ: уведомление о новом письме должно прийти сразу.
+            notifier.notifyNewMessages(outcome.newMessages, onlyImportant = false)
+        }
         var agentProcessed = 0
         var agentMoved = 0
         var agentError: String? = null
@@ -50,9 +56,9 @@ class SyncCoordinator(
             agentMoved = agentResult.moved
             agentError = agentResult.error
         }
-        if (notify && outcome.newMessages.isNotEmpty() && settings.notificationsEnabled()) {
+        if (shouldNotify && onlyImportant) {
             val fresh = messageDao.getByIds(outcome.newMessages.map { it.id })
-            notifier.notifyImportant(fresh)
+            notifier.notifyNewMessages(fresh, onlyImportant = true)
         }
         return SyncReport(
             newCount = outcome.newMessages.size,

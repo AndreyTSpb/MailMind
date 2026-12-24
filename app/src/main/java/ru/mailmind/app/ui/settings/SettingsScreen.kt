@@ -1,15 +1,19 @@
-@file:OptIn(ExperimentalMaterial3Api::class)
+@file:OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 
 package ru.mailmind.app.ui.settings
 
 import android.Manifest
+import android.content.Context
+import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Build
+import android.provider.Settings as AndroidSettings
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
@@ -45,6 +49,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -62,9 +67,13 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
 import ru.mailmind.app.BuildConfig
 import ru.mailmind.app.ai.AiPresets
 import ru.mailmind.app.data.AccountEntity
+import ru.mailmind.app.model.AiBackend
 import ru.mailmind.app.ui.ErrorBanner
 import ru.mailmind.app.ui.LabeledSwitchRow
 import ru.mailmind.app.ui.SectionHeader
@@ -78,6 +87,7 @@ fun SettingsScreen(
     val accounts by viewModel.accounts.collectAsStateWithLifecycle()
     val activeAccountId by viewModel.activeAccountId.collectAsStateWithLifecycle()
     val ui by viewModel.ui.collectAsStateWithLifecycle()
+    val pushStatus by viewModel.pushStatus.collectAsStateWithLifecycle()
     val context = LocalContext.current
     val uriHandler = LocalUriHandler.current
     val snackbarHostState = remember { SnackbarHostState() }
@@ -93,6 +103,21 @@ fun SettingsScreen(
     val permissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission(),
     ) { granted -> notificationsGranted = granted }
+    val lifecycleOwner = LocalLifecycleOwner.current
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                notificationsGranted =
+                    Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU ||
+                    ContextCompat.checkSelfPermission(
+                        context,
+                        Manifest.permission.POST_NOTIFICATIONS,
+                    ) == PackageManager.PERMISSION_GRANTED
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
 
     LaunchedEffect(Unit) {
         viewModel.messages.collect { snackbarHostState.showSnackbar(it) }
@@ -152,14 +177,16 @@ fun SettingsScreen(
                     verticalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
                     Text(
-                        text = "Совместимый с OpenAI Chat Completions API. Без ключа используется " +
-                            "локальный фильтр, письма никуда не отправляются.",
+                        text = "OpenAI-совместимый API, GigaChat или локальный сервер (llama.cpp, Ollama, " +
+                            "LM Studio). Без настроенного ИИ работает локальный фильтр, письма никуда " +
+                            "не отправляются.",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
-                    Row(
-                        modifier = Modifier.horizontalScroll(rememberScrollState()),
+                    FlowRow(
+                        modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
                         AiPresets.all.forEach { item ->
                             FilterChip(
@@ -173,7 +200,13 @@ fun SettingsScreen(
                         value = ui.baseUrl,
                         onValueChange = viewModel::onBaseUrlChange,
                         label = { Text("Адрес API") },
-                        supportingText = { Text("Например, https://api.deepseek.com/v1") },
+                        supportingText = {
+                            Text(
+                                preset.hint.ifBlank {
+                                    "Например, https://api.deepseek.com/v1"
+                                },
+                            )
+                        },
                         singleLine = true,
                         enabled = !ui.testing && !ui.saving,
                         modifier = Modifier.fillMaxWidth(),
@@ -182,19 +215,58 @@ fun SettingsScreen(
                         value = ui.model,
                         onValueChange = viewModel::onModelChange,
                         label = { Text("Модель") },
+                        supportingText = {
+                            when (preset.backend) {
+                                AiBackend.GIGACHAT -> Text("Например: GigaChat, GigaChat-Pro, GigaChat-Max.")
+                                AiBackend.LOCAL -> Text("Имя модели на сервере; для llama.cpp подойдёт имя из --alias.")
+                                else -> Text("Имя модели из выбранного сервиса.")
+                            }
+                        },
                         singleLine = true,
                         enabled = !ui.testing && !ui.saving,
                         modifier = Modifier.fillMaxWidth(),
                     )
+                    if (preset.backend == AiBackend.GIGACHAT) {
+                        Text(
+                            text = "Scope GigaChat",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                        FlowRow(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            listOf(
+                                "GIGACHAT_API_PERS" to "Физлица",
+                                "GIGACHAT_API_B2B" to "Бизнес-пакет",
+                                "GIGACHAT_API_CORP" to "Бизнес pay-as-you-go",
+                            ).forEach { (scope, title) ->
+                                FilterChip(
+                                    selected = ui.gigaScope == scope,
+                                    onClick = { viewModel.onGigaScopeChange(scope) },
+                                    label = { Text(title) },
+                                )
+                            }
+                        }
+                    }
                     OutlinedTextField(
                         value = ui.apiKeyInput,
                         onValueChange = viewModel::onApiKeyChange,
-                        label = { Text("API-ключ") },
+                        label = { Text(preset.keyLabel) },
                         placeholder = {
-                            if (ui.hasAiKey) Text("Ключ сохранён — оставьте пустым, чтобы не менять")
+                            when {
+                                ui.hasAiKey -> Text("Ключ сохранён — оставьте пустым, чтобы не менять")
+                                !preset.keyRequired -> Text("Обычно не требуется")
+                                else -> Text("Вставьте ключ")
+                            }
                         },
                         supportingText = {
-                            Text("Ключ шифруется на устройстве и отправляется только выбранному сервису.")
+                            if (preset.backend == AiBackend.LOCAL) {
+                                Text("Необязателен. Нужен, только если сервер запущен с проверкой API-ключа.")
+                            } else {
+                                Text("Ключ шифруется на устройстве и отправляется только выбранному сервису.")
+                            }
                         },
                         singleLine = true,
                         enabled = !ui.testing && !ui.saving,
@@ -211,30 +283,34 @@ fun SettingsScreen(
                         keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
                         modifier = Modifier.fillMaxWidth(),
                     )
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        if (ui.hasAiKey) {
-                            Row(verticalAlignment = Alignment.CenterVertically) {
-                                Icon(
-                                    Icons.Filled.Check,
-                                    contentDescription = null,
-                                    tint = MaterialTheme.colorScheme.primary,
-                                    modifier = Modifier.size(16.dp),
-                                )
-                                Text(
-                                    text = " Ключ сохранён",
-                                    style = MaterialTheme.typography.labelMedium,
-                                    color = MaterialTheme.colorScheme.primary,
-                                )
+                    if (ui.hasAiKey || preset.keyUrl.isNotBlank()) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            if (ui.hasAiKey) {
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    Icon(
+                                        Icons.Filled.Check,
+                                        contentDescription = null,
+                                        tint = MaterialTheme.colorScheme.primary,
+                                        modifier = Modifier.size(16.dp),
+                                    )
+                                    Text(
+                                        text = " Ключ сохранён",
+                                        style = MaterialTheme.typography.labelMedium,
+                                        color = MaterialTheme.colorScheme.primary,
+                                    )
+                                }
+                            } else {
+                                Spacer(Modifier.weight(1f))
                             }
-                        } else {
-                            Spacer(Modifier.size(1.dp))
-                        }
-                        TextButton(onClick = { uriHandler.openUri(preset.keyUrl) }) {
-                            Text("Где взять ключ")
+                            if (preset.keyUrl.isNotBlank()) {
+                                TextButton(onClick = { uriHandler.openUri(preset.keyUrl) }) {
+                                    Text("Где взять ключ")
+                                }
+                            }
                         }
                     }
                     LabeledSwitchRow(
@@ -329,15 +405,72 @@ fun SettingsScreen(
             ) {
                 Column(modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp)) {
                     LabeledSwitchRow(
+                        title = "Push-синхронизация (IMAP IDLE)",
+                        subtitle = "Получать новые письма сразу, пока работает служба. " +
+                            "В строке состояния появится постоянное уведомление. Если выключить, " +
+                            "почта проверяется как раньше — примерно каждые 15 минут.",
+                        checked = ui.idleSync,
+                        onCheckedChange = { enabled ->
+                            viewModel.setIdleSync(enabled)
+                            if (
+                                enabled &&
+                                ui.notificationsEnabled &&
+                                Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+                                !notificationsGranted
+                            ) {
+                                permissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                            }
+                        },
+                    )
+                    LabeledSwitchRow(
                         title = "Фоновая синхронизация",
-                        subtitle = "Проверять почту примерно каждые 15 минут и разбирать новые письма. " +
-                            "Android может откладывать запуск для экономии батареи.",
+                        subtitle = "Проверять почту примерно каждые 15 минут. Работает и как страховка, " +
+                            "когда включён push. Android может откладывать запуск для экономии батареи.",
                         checked = ui.backgroundSync,
                         onCheckedChange = viewModel::setBackgroundSync,
                     )
+                    if (ui.idleSync) {
+                        val pushStatusText = when {
+                            !pushStatus.running -> "Служба Push сейчас не запущена."
+                            pushStatus.total == 0 -> "Push запускается…"
+                            pushStatus.error != null -> "Push: ${pushStatus.error}"
+                            pushStatus.connected >= pushStatus.total ->
+                                "Push подключён: ${pushStatus.connected} из ${pushStatus.total} ящиков."
+                            else -> "Push подключается: ${pushStatus.connected} из ${pushStatus.total} ящиков."
+                        }
+                        Text(
+                            text = "Push держит постоянное соединение и расходует батарею активнее. " +
+                                "Если Android останавливает службу при экономии энергии, разрешите " +
+                                "приложению работу в фоне в системных настройках. Фоновая проверка " +
+                                "остаётся страховкой.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.padding(vertical = 6.dp),
+                        )
+                        Text(
+                            text = pushStatusText,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = if (pushStatus.error != null) {
+                                MaterialTheme.colorScheme.error
+                            } else {
+                                MaterialTheme.colorScheme.primary
+                            },
+                            modifier = Modifier.padding(bottom = 6.dp),
+                        )
+                        if (!ui.notificationsEnabled) {
+                            Text(
+                                text = "Push включён, но уведомления о новых письмах выключены — " +
+                                    "включите переключатель ниже.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.error,
+                                modifier = Modifier.padding(bottom = 6.dp),
+                            )
+                        }
+                    }
                     LabeledSwitchRow(
-                        title = "Уведомлять о важных письмах",
-                        subtitle = "Уведомление придёт, если ИИ оценил письмо не ниже 70 из 100.",
+                        title = "Уведомлять о новых письмах",
+                        subtitle = "Показывать уведомление при появлении нового письма. " +
+                            "Push присылает его сразу, фоновая проверка — при ближайшем запуске.",
                         checked = ui.notificationsEnabled,
                         onCheckedChange = { enabled ->
                             viewModel.setNotificationsEnabled(enabled)
@@ -350,6 +483,15 @@ fun SettingsScreen(
                             }
                         },
                     )
+                    if (ui.notificationsEnabled) {
+                        LabeledSwitchRow(
+                            title = "Только важные письма",
+                            subtitle = "Уведомлять только о письмах, которые ИИ оценил не ниже 70 из 100. " +
+                                "Без настроенного ИИ этот режим уведомления не покажет.",
+                            checked = ui.notifyOnlyImportant,
+                            onCheckedChange = viewModel::setNotifyOnlyImportant,
+                        )
+                    }
                     if (
                         ui.notificationsEnabled &&
                         Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
@@ -361,6 +503,14 @@ fun SettingsScreen(
                             },
                         ) {
                             Text("Разрешить уведомления в Android")
+                        }
+                    }
+                    if (ui.notificationsEnabled) {
+                        TextButton(onClick = viewModel::testNotification) {
+                            Text("Проверить уведомление")
+                        }
+                        TextButton(onClick = { openNotificationSettings(context) }) {
+                            Text("Настройки уведомлений Android")
                         }
                     }
                 }
@@ -427,6 +577,14 @@ fun SettingsScreen(
                 TextButton(onClick = { accountToDelete = null }) { Text("Отмена") }
             },
         )
+    }
+}
+
+private fun openNotificationSettings(context: Context) {
+    runCatching {
+        val intent = Intent(AndroidSettings.ACTION_APP_NOTIFICATION_SETTINGS)
+            .putExtra(AndroidSettings.EXTRA_APP_PACKAGE, context.packageName)
+        context.startActivity(intent)
     }
 }
 

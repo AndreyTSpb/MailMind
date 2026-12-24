@@ -4,6 +4,8 @@ import android.content.Context
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import ru.mailmind.app.ai.AiPresets
+import ru.mailmind.app.model.AiBackend
 import ru.mailmind.app.model.AiConfig
 
 class SettingsStore(context: Context, private val secrets: SecretStore) {
@@ -11,6 +13,10 @@ class SettingsStore(context: Context, private val secrets: SecretStore) {
         .getSharedPreferences("mailmind_settings", Context.MODE_PRIVATE)
     private val _activeAccountId = MutableStateFlow(prefs.getLong(KEY_ACTIVE_ACCOUNT, 0L))
     val activeAccountId: StateFlow<Long> = _activeAccountId.asStateFlow()
+
+    init {
+        migrateLegacyAiKey()
+    }
 
     fun setActiveAccountId(id: Long) {
         prefs.edit().putLong(KEY_ACTIVE_ACCOUNT, id).apply()
@@ -27,6 +33,7 @@ class SettingsStore(context: Context, private val secrets: SecretStore) {
     fun setSendBodies(value: Boolean) = prefs.edit().putBoolean(KEY_AI_SEND_BODIES, value).apply()
     fun aiInstructions(): String = prefs.getString(KEY_AI_INSTRUCTIONS, "") ?: ""
     fun setAiInstructions(value: String) = prefs.edit().putString(KEY_AI_INSTRUCTIONS, value).apply()
+    fun gigaScope(): String = prefs.getString(KEY_AI_GIGA_SCOPE, DEFAULT_GIGA_SCOPE) ?: DEFAULT_GIGA_SCOPE
 
     fun autoProcess(): Boolean = prefs.getBoolean(KEY_AI_AUTO_PROCESS, true)
     fun setAutoProcess(value: Boolean) = prefs.edit().putBoolean(KEY_AI_AUTO_PROCESS, value).apply()
@@ -35,22 +42,34 @@ class SettingsStore(context: Context, private val secrets: SecretStore) {
 
     fun backgroundSync(): Boolean = prefs.getBoolean(KEY_BACKGROUND_SYNC, true)
     fun setBackgroundSync(value: Boolean) = prefs.edit().putBoolean(KEY_BACKGROUND_SYNC, value).apply()
+    fun idleSyncEnabled(): Boolean = prefs.getBoolean(KEY_IDLE_SYNC, true)
+    fun setIdleSyncEnabled(value: Boolean) = prefs.edit().putBoolean(KEY_IDLE_SYNC, value).apply()
     fun notificationsEnabled(): Boolean = prefs.getBoolean(KEY_NOTIFICATIONS, true)
     fun setNotificationsEnabled(value: Boolean) =
         prefs.edit().putBoolean(KEY_NOTIFICATIONS, value).apply()
+    /** false — уведомлять о каждом новом письме, true — только о важных. */
+    fun notifyOnlyImportant(): Boolean = prefs.getBoolean(KEY_NOTIFY_ONLY_IMPORTANT, false)
+    fun setNotifyOnlyImportant(value: Boolean) =
+        prefs.edit().putBoolean(KEY_NOTIFY_ONLY_IMPORTANT, value).apply()
     fun notificationPermissionAsked(): Boolean = prefs.getBoolean(KEY_NOTIFICATION_ASKED, false)
     fun setNotificationPermissionAsked(value: Boolean) =
         prefs.edit().putBoolean(KEY_NOTIFICATION_ASKED, value).apply()
 
-    fun hasAiKey(): Boolean = !secrets.get(SecretKeys.AI_API_KEY).isNullOrBlank()
-    fun storedAiApiKey(): String? = secrets.get(SecretKeys.AI_API_KEY)?.takeIf { it.isNotBlank() }
-    fun saveAiKey(apiKey: String) = secrets.put(SecretKeys.AI_API_KEY, apiKey.trim())
-    fun clearAiKey() {
-        secrets.remove(SecretKeys.AI_API_KEY)
-        setAiEnabled(false)
+    fun hasAiKey(): Boolean = hasAiKey(aiPresetId())
+    fun hasAiKey(presetId: String): Boolean =
+        !secrets.get(SecretKeys.aiApiKey(presetId)).isNullOrBlank()
+
+    fun storedAiApiKey(presetId: String = aiPresetId()): String? =
+        secrets.get(SecretKeys.aiApiKey(presetId))?.takeIf { it.isNotBlank() }
+
+    fun clearAiKey(presetId: String) {
+        secrets.remove(SecretKeys.aiApiKey(presetId))
     }
 
-    fun isAiActive(): Boolean = isAiEnabled() && hasAiKey()
+    fun isAiActive(): Boolean {
+        val preset = AiPresets.byId(aiPresetId())
+        return isAiEnabled() && (preset.backend == AiBackend.LOCAL || hasAiKey(preset.id))
+    }
 
     fun saveAiSettings(
         presetId: String,
@@ -60,8 +79,11 @@ class SettingsStore(context: Context, private val secrets: SecretStore) {
         enabled: Boolean,
         sendBodies: Boolean,
         instructions: String,
+        gigaScope: String = DEFAULT_GIGA_SCOPE,
     ) {
-        if (!apiKey.isNullOrBlank()) secrets.put(SecretKeys.AI_API_KEY, apiKey.trim())
+        if (!apiKey.isNullOrBlank()) {
+            secrets.put(SecretKeys.aiApiKey(presetId), apiKey.trim())
+        }
         prefs.edit()
             .putString(KEY_AI_PRESET, presetId)
             .putString(KEY_AI_BASE_URL, baseUrl.trim())
@@ -69,25 +91,42 @@ class SettingsStore(context: Context, private val secrets: SecretStore) {
             .putBoolean(KEY_AI_ENABLED, enabled)
             .putBoolean(KEY_AI_SEND_BODIES, sendBodies)
             .putString(KEY_AI_INSTRUCTIONS, instructions.trim())
+            .putString(KEY_AI_GIGA_SCOPE, gigaScope.trim())
             .apply()
     }
 
     /** Конфигурация для запросов или null, если ИИ выключен / нет ключа. */
     fun aiConfig(): AiConfig? {
-        if (!isAiActive()) return null
-        val key = secrets.get(SecretKeys.AI_API_KEY)?.takeIf { it.isNotBlank() } ?: return null
+        if (!isAiEnabled()) return null
+        val preset = AiPresets.byId(aiPresetId())
+        val key = secrets.get(SecretKeys.aiApiKey(preset.id)).orEmpty()
+        if (preset.backend != AiBackend.LOCAL && key.isBlank()) return null
         return AiConfig(
             baseUrl = aiBaseUrl(),
             model = aiModel(),
             apiKey = key,
             sendBodies = sendBodies(),
             instructions = aiInstructions(),
+            backend = preset.backend,
+            gigaScope = gigaScope(),
         )
+    }
+
+    private fun migrateLegacyAiKey() {
+        runCatching {
+            val legacy = secrets.get(SecretKeys.LEGACY_AI_API_KEY)?.takeIf { it.isNotBlank() } ?: return
+            val presetId = prefs.getString(KEY_AI_PRESET, "deepseek") ?: "deepseek"
+            if (secrets.get(SecretKeys.aiApiKey(presetId)).isNullOrBlank()) {
+                secrets.put(SecretKeys.aiApiKey(presetId), legacy)
+            }
+            secrets.remove(SecretKeys.LEGACY_AI_API_KEY)
+        }
     }
 
     companion object {
         const val DEFAULT_BASE_URL = "https://api.deepseek.com/v1"
         const val DEFAULT_MODEL = "deepseek-chat"
+        const val DEFAULT_GIGA_SCOPE = "GIGACHAT_API_PERS"
         private const val KEY_ACTIVE_ACCOUNT = "active_account_id"
         private const val KEY_AI_ENABLED = "ai_enabled"
         private const val KEY_AI_PRESET = "ai_preset"
@@ -95,10 +134,13 @@ class SettingsStore(context: Context, private val secrets: SecretStore) {
         private const val KEY_AI_MODEL = "ai_model"
         private const val KEY_AI_SEND_BODIES = "ai_send_bodies"
         private const val KEY_AI_INSTRUCTIONS = "ai_instructions"
+        private const val KEY_AI_GIGA_SCOPE = "ai_giga_scope"
         private const val KEY_AI_AUTO_PROCESS = "ai_auto_process"
         private const val KEY_AI_AUTO_SORT = "ai_auto_sort"
         private const val KEY_BACKGROUND_SYNC = "background_sync"
+        private const val KEY_IDLE_SYNC = "idle_sync_enabled"
         private const val KEY_NOTIFICATIONS = "notifications_enabled"
+        private const val KEY_NOTIFY_ONLY_IMPORTANT = "notify_only_important"
         private const val KEY_NOTIFICATION_ASKED = "notification_permission_asked"
     }
 }

@@ -171,7 +171,13 @@ class MailViewModel(private val container: AppContainer) : ViewModel() {
 
     fun refresh() {
         val account = activeAccount.value ?: return
-        startSync(account.id, selectedFolder.value, includeFolders = true)
+        val folder = selectedFolder.value
+        startSync(
+            accountId = account.id,
+            folderName = folder,
+            includeFolders = true,
+            notifyNew = folder == MailRepository.INBOX,
+        )
     }
 
     fun selectFolder(folderName: String) {
@@ -208,7 +214,12 @@ class MailViewModel(private val container: AppContainer) : ViewModel() {
         searchQuery.value = ""
     }
 
-    private fun startSync(accountId: Long, folderName: String, includeFolders: Boolean) {
+    private fun startSync(
+        accountId: Long,
+        folderName: String,
+        includeFolders: Boolean,
+        notifyNew: Boolean = false,
+    ) {
         if (syncing.value) return
         syncing.value = true
         viewModelScope.launch {
@@ -218,7 +229,7 @@ class MailViewModel(private val container: AppContainer) : ViewModel() {
                     folderName = folderName,
                     includeFolders = includeFolders,
                     processAgent = true,
-                    notify = false,
+                    notify = notifyNew,
                 )
                 if (report.agentError != null) {
                     _events.tryEmit("Почта синхронизирована. ИИ: ${report.agentError}")

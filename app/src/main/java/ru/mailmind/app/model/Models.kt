@@ -105,13 +105,40 @@ data class ClassificationResult(
     val confidence: Double,
 )
 
+enum class AiBackend {
+    /** Любой OpenAI-совместимый сервис с постоянным Bearer-ключом. */
+    OPENAI_COMPATIBLE,
+    /** GigaChat: ключ авторизации обменивается на OAuth access token. */
+    GIGACHAT,
+    /** llama.cpp, Ollama, LM Studio или другой сервер в локальной сети. */
+    LOCAL,
+}
+
 data class AiConfig(
     val baseUrl: String,
     val model: String,
     val apiKey: String,
     val sendBodies: Boolean,
     val instructions: String,
+    val backend: AiBackend = AiBackend.OPENAI_COMPATIBLE,
+    val gigaScope: String = "GIGACHAT_API_PERS",
 )
+
+/**
+ * Яндекс IMAP плохо принимает длинные имена папок (особенно с кириллицей и тире),
+ * поэтому для него используются короткие ASCII-имена. Остальные сервисы сохраняют
+ * привычные русские названия.
+ */
+fun MailCategory.aiFolderNameFor(provider: MailProvider): String = when {
+    provider != MailProvider.YANDEX -> aiFolderName
+    this == MailCategory.WORK -> "MailMind-Work"
+    this == MailCategory.PERSONAL -> "MailMind-Personal"
+    this == MailCategory.BILLS -> "MailMind-Bills"
+    this == MailCategory.PROMO -> "MailMind-Promo"
+    this == MailCategory.NOTIFICATION -> "MailMind-Notify"
+    this == MailCategory.SPAM -> "MailMind-Spam"
+    else -> "MailMind-Other"
+}
 
 fun String.toMailProvider(): MailProvider {
     val domain = substringAfterLast('@', "").lowercase()

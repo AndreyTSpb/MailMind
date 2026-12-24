@@ -72,6 +72,7 @@ fun MailMindRoot() {
                 onAddAccount = { navController.navigate("addAccount") },
                 onOpenMessage = { id -> navController.navigate("message/$id") },
                 onCompose = { navController.navigate("compose") },
+                onEditDraft = { id -> navController.navigate("draft/$id") },
             )
         }
         composable("addAccount") {
@@ -124,6 +125,21 @@ fun MailMindRoot() {
                 onSent = { navController.popBackStack() },
             )
         }
+        composable(
+            route = "draft/{draftId}",
+            arguments = listOf(navArgument("draftId") { type = NavType.LongType }),
+        ) { entry ->
+            val draftId = entry.arguments?.getLong("draftId")
+            ComposeScreen(
+                container = container,
+                initialTo = "",
+                initialSubject = "",
+                inReplyTo = "",
+                onBack = { navController.popBackStack() },
+                onSent = { navController.popBackStack() },
+                initialDraftId = draftId,
+            )
+        }
     }
 }
 
@@ -133,6 +149,7 @@ private fun HomeRoute(
     onAddAccount: () -> Unit,
     onOpenMessage: (Long) -> Unit,
     onCompose: () -> Unit,
+    onEditDraft: (Long) -> Unit,
 ) {
     val context = LocalContext.current
     val homeViewModel: HomeViewModel = viewModel(factory = viewModelFactory { HomeViewModel(container) })
@@ -154,6 +171,13 @@ private fun HomeRoute(
             }
         }
     }
+    LaunchedEffect(accounts?.size) {
+        // После добавления первого ящика запускаем push-службу, не дожидаясь
+        // повторного onStart активности.
+        if (!accounts.isNullOrEmpty()) {
+            container.applyIdleSyncSetting()
+        }
+    }
     when {
         accounts == null -> Box(
             modifier = Modifier
@@ -168,6 +192,7 @@ private fun HomeRoute(
             onAddAccount = onAddAccount,
             onOpenMessage = onOpenMessage,
             onCompose = onCompose,
+            onEditDraft = onEditDraft,
         )
     }
 }
@@ -178,6 +203,7 @@ private fun MainTabs(
     onAddAccount: () -> Unit,
     onOpenMessage: (Long) -> Unit,
     onCompose: () -> Unit,
+    onEditDraft: (Long) -> Unit,
 ) {
     var selectedTab by rememberSaveable { mutableIntStateOf(0) }
     val mailViewModel: MailViewModel = viewModel(factory = viewModelFactory { MailViewModel(container) })
@@ -230,6 +256,7 @@ private fun MainTabs(
                     viewModel = mailViewModel,
                     onOpenMessage = onOpenMessage,
                     onCompose = onCompose,
+                    onEditDraft = onEditDraft,
                     onOpenAgent = { selectedTab = 1 },
                     onAddAccount = onAddAccount,
                 )

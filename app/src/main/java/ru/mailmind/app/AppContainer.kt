@@ -4,6 +4,7 @@ import android.content.Context
 import ru.mailmind.app.ai.AiClassifier
 import ru.mailmind.app.ai.AiClient
 import ru.mailmind.app.ai.LocalClassifier
+import ru.mailmind.app.ai.ReplyDraftGenerator
 import ru.mailmind.app.data.AppDatabase
 import ru.mailmind.app.data.SecretStore
 import ru.mailmind.app.data.SettingsStore
@@ -14,6 +15,7 @@ import ru.mailmind.app.repository.AgentRepository
 import ru.mailmind.app.repository.MailRepository
 import ru.mailmind.app.repository.SyncCoordinator
 import ru.mailmind.app.sync.SyncScheduler
+import ru.mailmind.app.sync.PushSyncController
 
 class AppContainer(context: Context) {
     private val appContext = context.applicationContext
@@ -30,9 +32,12 @@ class AppContainer(context: Context) {
     )
     val aiClient: AiClient = AiClient()
     val aiClassifier: AiClassifier = AiClassifier(aiClient)
+    val replyDraftGenerator: ReplyDraftGenerator = ReplyDraftGenerator(aiClient)
     val localClassifier: LocalClassifier = LocalClassifier()
     val agentRepository: AgentRepository = AgentRepository(
         messageDao = database.messageDao(),
+        folderDao = database.folderDao(),
+        accountRepository = accountRepository,
         settings = settingsStore,
         aiClassifier = aiClassifier,
         localClassifier = localClassifier,
@@ -50,5 +55,10 @@ class AppContainer(context: Context) {
 
     fun applyBackgroundSyncSetting(enabled: Boolean) {
         SyncScheduler.apply(appContext, enabled)
+    }
+
+    /** Запускает push-службу, если настройка включена, иначе останавливает её. */
+    fun applyIdleSyncSetting() {
+        PushSyncController.apply(appContext)
     }
 }

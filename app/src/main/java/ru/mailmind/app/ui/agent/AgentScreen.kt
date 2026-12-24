@@ -50,7 +50,7 @@ fun AgentScreen(
     viewModel: AgentViewModel,
     onOpenSettings: () -> Unit,
 ) {
-    val account by viewModel.activeAccount.collectAsStateWithLifecycle()
+    val accountCount by viewModel.accountCount.collectAsStateWithLifecycle()
     val unclassified by viewModel.unclassifiedCount.collectAsStateWithLifecycle()
     val localCount by viewModel.localClassifiedCount.collectAsStateWithLifecycle()
     val categoryCounts by viewModel.categoryCounts.collectAsStateWithLifecycle()
@@ -62,6 +62,7 @@ fun AgentScreen(
     val statusMessage by viewModel.statusMessage.collectAsStateWithLifecycle()
     val errorMessage by viewModel.errorMessage.collectAsStateWithLifecycle()
     var showAutoSortDialog by remember { mutableStateOf(false) }
+    var showSortAllDialog by remember { mutableStateOf(false) }
 
     LaunchedEffect(Unit) {
         viewModel.reloadSettings()
@@ -131,7 +132,7 @@ fun AgentScreen(
                     verticalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
                     Text(
-                        text = "Очередь разбора",
+                        text = "Очередь разбора во всех ящиках",
                         style = MaterialTheme.typography.titleSmall,
                         color = MaterialTheme.colorScheme.primary,
                     )
@@ -160,7 +161,7 @@ fun AgentScreen(
                     }
                     Button(
                         onClick = viewModel::processNow,
-                        enabled = !processing && pending > 0 && account != null,
+                        enabled = !processing && pending > 0 && accountCount > 0,
                         modifier = Modifier.fillMaxWidth(),
                         shape = RoundedCornerShape(12.dp),
                     ) {
@@ -217,7 +218,7 @@ fun AgentScreen(
                     LabeledSwitchRow(
                         title = "Автосортировка по папкам",
                         subtitle = if (aiActive) {
-                            "Переносить подходящие письма в папки «MailMind — …» на сервере."
+                            "Переносить подходящие письма в папки MailMind на сервере."
                         } else {
                             "Сейчас не действует: сначала настройте ИИ."
                         },
@@ -231,6 +232,22 @@ fun AgentScreen(
                         },
                         enabled = aiActive || autoSort,
                     )
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                    OutlinedButton(
+                        onClick = { showSortAllDialog = true },
+                        enabled = !processing && accountCount > 0,
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(12.dp),
+                    ) {
+                        Text("Разложить уже размеченные")
+                    }
+                    Text(
+                        text = "Однократно применить папки к письмам, которые ИИ уже разметил, " +
+                            "во всех подключённых ящиках.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.padding(bottom = 10.dp),
+                    )
                 }
             }
             Text(
@@ -239,6 +256,12 @@ fun AgentScreen(
                     "не ниже ${(AgentRepository.AUTO_SORT_MIN_CONFIDENCE * 100).toInt()}%. " +
                     "Спам, важные письма и письма с вопросом остаются во «Входящих». " +
                     "ИИ никогда не удаляет и не отправляет письма.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            Text(
+                text = "Для Яндекс Почты используются короткие имена папок (MailMind-Work, " +
+                    "MailMind-Promo и т. п.): её IMAP плохо принимает длинные названия.",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
@@ -277,9 +300,10 @@ fun AgentScreen(
             title = { Text("Включить автосортировку?") },
             text = {
                 Text(
-                    "ИИ будет создавать на сервере папки «MailMind — …» и переносить туда " +
+                    "ИИ будет создавать на сервере папки MailMind и переносить туда " +
                         "подходящие письма из «Входящих». Останутся на месте спам, важные письма, " +
                         "письма, требующие ответа, и письма с неуверенной классификацией. " +
+                        "Уже размеченные письма во всех ящиках будут разложены сразу. " +
                         "Письма не удаляются и не отправляются.",
                 )
             },
@@ -288,6 +312,7 @@ fun AgentScreen(
                     onClick = {
                         showAutoSortDialog = false
                         viewModel.setAutoSort(true)
+                        viewModel.applySortToAllAccounts()
                     },
                 ) {
                     Text("Включить")
@@ -295,6 +320,34 @@ fun AgentScreen(
             },
             dismissButton = {
                 TextButton(onClick = { showAutoSortDialog = false }) { Text("Отмена") }
+            },
+        )
+    }
+
+    if (showSortAllDialog) {
+        AlertDialog(
+            onDismissRequest = { showSortAllDialog = false },
+            title = { Text("Разложить размеченные письма?") },
+            text = {
+                Text(
+                    "Приложение создаст нужные папки на серверах всех подключённых ящиков и " +
+                        "перенесёт туда письма, которые ИИ уже разметил и которые подходят под " +
+                        "правила автосортировки. Важные письма, спам и письма с вопросом " +
+                        "останутся во «Входящих». Письма не удаляются и не отправляются.",
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        showSortAllDialog = false
+                        viewModel.applySortToAllAccounts()
+                    },
+                ) {
+                    Text("Разложить")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showSortAllDialog = false }) { Text("Отмена") }
             },
         )
     }

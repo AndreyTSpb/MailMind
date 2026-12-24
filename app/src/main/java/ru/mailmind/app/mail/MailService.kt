@@ -19,9 +19,12 @@ import javax.mail.Session
 import javax.mail.Store
 import javax.mail.Transport
 import javax.mail.UIDFolder
+import javax.mail.event.MessageCountAdapter
+import javax.mail.event.MessageCountEvent
 import javax.mail.internet.InternetAddress
 import javax.mail.internet.MimeMessage
 import javax.mail.internet.MimeUtility
+import javax.mail.search.HeaderTerm
 
 data class FolderSnapshot(
     val name: String,
@@ -55,6 +58,52 @@ data class SyncFolderData(
     val uidValidity: Long?,
     val unreadCount: Int,
 )
+
+data class BatchMoveData(
+    /** UID в исходной папке → UID в целевой (null, если сервер не сообщил новый UID). */
+    val movedUids: Map<Long, Long?>,
+    /** UID, которых уже нет в исходной папке. */
+    val missingUids: Set<Long>,
+)
+
+data class DraftSaveData(
+    val uid: Long,
+    val uidValidity: Long?,
+)
+
+class IdleUnsupportedException : MailException(
+    "Сервер не поддерживает IMAP IDLE. Почта продолжит проверяться по расписанию.",
+)
+
+/**
+ * Ручка для остановки блокирующего IMAP IDLE из другого потока/корутины.
+ * Закрытие сокета заставляет IMAPFolder.idle() немедленно завершиться.
+ */
+class ImapIdleHandle {
+    @Volatile private var store: Store? = null
+    @Volatile private var folder: IMAPFolder? = null
+
+    @Volatile
+    var closed: Boolean = false
+        private set
+
+    internal fun attachStore(value: Store) {
+        store = value
+        if (closed) runCatching { value.close() }
+    }
+
+    internal fun attachFolder(value: IMAPFolder) {
+        folder = value
+        if (closed) runCatching { value.forceClose() }
+    }
+
+    fun close() {
+        if (closed) return
+        closed = true
+        runCatching { folder?.forceClose() }
+        runCatching { store?.close() }
+    }
+}
 
 /**
  * Тонкая обёртка над JavaMail. Каждая операция открывает своё соединение —
@@ -150,6 +199,67 @@ class MailService(
             throw e
         } catch (e: Exception) {
             throw MailException(MailErrors.userMessage(e), e)
+        }
+    }
+
+    /**
+     * Держит папку INBOX в режиме IMAP IDLE. Блокируется до закрытия [handle]
+     * или обрыва соединения. [onEvent] вызывается из потока IDLE и должен быть
+     * неблокирующим — достаточно отправить сигнал в Channel.
+     */
+    suspend fun idleInbox(
+        connection: AccountConnection,
+        password: String,
+        handle: ImapIdleHandle,
+        onReady: () -> Unit = {},
+        onEvent: () -> Unit,
+    ): Unit = withContext(Dispatchers.IO) {
+        var store: Store? = null
+        var folder: IMAPFolder? = null
+        try {
+            val session = imapSession(connection)
+            val createdStore = session.getStore("imap")
+            store = createdStore
+            handle.attachStore(createdStore)
+            createdStore.connect(connection.imapHost, connection.imapPort, connection.email, password)
+            if (handle.closed) return@withContext
+            val inbox = createdStore.getFolder("INBOX")
+            if (inbox !is IMAPFolder) throw IdleUnsupportedException()
+            if (!inbox.exists()) throw MailException("В ящике не найдена папка «Входящие».")
+            folder = inbox
+            handle.attachFolder(inbox)
+            inbox.open(Folder.READ_ONLY)
+            inbox.addMessageCountListener(object : MessageCountAdapter() {
+                override fun messagesAdded(e: MessageCountEvent) {
+                    if (!handle.closed) onEvent()
+                }
+            })
+            onReady()
+            var instantReturns = 0
+            while (!handle.closed) {
+                val started = System.nanoTime()
+                inbox.idle()
+                if (handle.closed) break
+                val elapsedMs = (System.nanoTime() - started) / 1_000_000L
+                if (elapsedMs < 500L) {
+                    instantReturns += 1
+                    if (instantReturns >= 5) throw IdleUnsupportedException()
+                } else {
+                    instantReturns = 0
+                }
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: IdleUnsupportedException) {
+            if (!handle.closed) throw e
+        } catch (e: MailException) {
+            if (!handle.closed) throw e
+        } catch (e: Exception) {
+            if (!handle.closed) throw MailException(MailErrors.userMessage(e), e)
+        } finally {
+            handle.close()
+            runCatching { folder?.close(false) }
+            runCatching { store?.close() }
         }
     }
 
@@ -351,6 +461,72 @@ class MailService(
         }
     }
 
+    /**
+     * Переносит пачку писем в одну папку за одно подключение и один IMAP-команду.
+     * Это критично для Яндекса: он рвёт соединение при десятках быстрых логинов.
+     */
+    suspend fun moveMessages(
+        connection: AccountConnection,
+        password: String,
+        sourceFolder: String,
+        targetFolder: String,
+        uids: List<Long>,
+    ): BatchMoveData = ioOperation {
+        val uniqueUids = uids.distinct()
+        if (uniqueUids.isEmpty()) {
+            return@ioOperation BatchMoveData(emptyMap(), emptySet())
+        }
+        withImap(connection, password) { store ->
+            val source = store.getFolder(sourceFolder)
+            if (!source.exists()) throw MailException("Исходная папка «$sourceFolder» не найдена.")
+            val target = store.getFolder(targetFolder)
+            if (!target.exists()) {
+                val created = target.create(Folder.HOLDS_MESSAGES)
+                if (!created) throw MailException("Не удалось создать папку «$targetFolder» на сервере.")
+            }
+            val imapSource = source as? IMAPFolder
+                ?: throw MailException("Сервер не поддерживает перемещение писем.")
+            source.open(Folder.READ_WRITE)
+            var targetOpened = false
+            try {
+                target.open(Folder.READ_WRITE)
+                targetOpened = true
+                val uidFolder = imapSource as UIDFolder
+                val found = mutableListOf<Pair<Long, Message>>()
+                val missing = linkedSetOf<Long>()
+                for (uid in uniqueUids) {
+                    val message = uidFolder.getMessageByUID(uid)
+                    if (message == null) {
+                        missing += uid
+                    } else {
+                        found += uid to message
+                    }
+                }
+                val moved = linkedMapOf<Long, Long?>()
+                if (found.isNotEmpty()) {
+                    val sourceMessages = found.map { it.second }.toTypedArray()
+                    val appended = try {
+                        imapSource.moveUIDMessages(sourceMessages, target)
+                    } catch (moveError: Exception) {
+                        // Серверы без MOVE поддерживают COPY + \Deleted.
+                        val copied = imapSource.copyUIDMessages(sourceMessages, target)
+                            ?: throw moveError
+                        sourceMessages.forEach { runCatching { it.setFlag(Flags.Flag.DELETED, true) } }
+                        imapSource.expunge()
+                        copied
+                    }
+                    found.forEachIndexed { index, (uid, _) ->
+                        moved[uid] = appended?.getOrNull(index)?.uid?.takeIf { it > 0 }
+                    }
+                }
+                BatchMoveData(movedUids = moved, missingUids = missing)
+            } finally {
+                if (targetOpened) runCatching { target.close(false) }
+                runCatching { source.close(false) }
+            }
+        }
+    }
+
     suspend fun ensureFolder(
         connection: AccountConnection,
         password: String,
@@ -405,6 +581,110 @@ class MailService(
                 runCatching { transport.close() }
             }
         }
+    }
+
+    /**
+     * Сохраняет новую версию черновика в серверную папку черновиков.
+     * Старая версия (oldUid) удаляется только после успешного APPEND новой.
+     */
+    suspend fun saveDraft(
+        connection: AccountConnection,
+        password: String,
+        folderName: String,
+        oldUid: Long?,
+        messageId: String,
+        to: String,
+        subject: String,
+        body: String,
+        inReplyTo: String?,
+    ): DraftSaveData = ioOperation {
+        withImap(connection, password) { store ->
+            val folder = store.getFolder(folderName)
+            if (!folder.exists()) throw MailException("Папка «$folderName» не найдена на сервере.")
+            val imapFolder = folder as? IMAPFolder
+                ?: throw MailException("Сервер не поддерживает сохранение черновиков.")
+            val session = imapSession(connection)
+            val message = buildOutgoingMessage(
+                session = session,
+                connection = connection,
+                to = to,
+                subject = subject,
+                body = body,
+                inReplyTo = inReplyTo,
+                messageId = messageId,
+                draft = true,
+            )
+            folder.open(Folder.READ_WRITE)
+            try {
+                val uidFolder = folder as? UIDFolder
+                val appended = imapFolder.appendUIDMessages(arrayOf(message))
+                var newUid = appended?.firstOrNull()?.uid?.takeIf { it > 0 }
+                if (newUid == null) {
+                    newUid = findMessageUid(folder, uidFolder, messageId, excludeUid = oldUid)
+                }
+                if (newUid == null) {
+                    throw MailException(
+                        "Черновик добавлен на сервер, но сервер не сообщил его UID. " +
+                            "Обновите папку «Черновики».",
+                    )
+                }
+                if (oldUid != null && oldUid > 0 && oldUid != newUid) {
+                    val old = uidFolder?.getMessageByUID(oldUid)
+                    if (old != null) {
+                        old.setFlag(Flags.Flag.DELETED, true)
+                        folder.expunge()
+                    }
+                }
+                DraftSaveData(
+                    uid = newUid,
+                    uidValidity = runCatching { uidFolder?.getUIDValidity() }.getOrNull(),
+                )
+            } finally {
+                runCatching { folder.close(false) }
+            }
+        }
+    }
+
+    /** Удаляет черновик с сервера без перемещения в корзину. */
+    suspend fun deleteDraft(
+        connection: AccountConnection,
+        password: String,
+        folderName: String,
+        uid: Long,
+    ) = ioOperation {
+        withImap(connection, password) { store ->
+            val folder = store.getFolder(folderName)
+            if (!folder.exists()) return@withImap
+            folder.open(Folder.READ_WRITE)
+            try {
+                val uidFolder = folder as? UIDFolder
+                    ?: throw MailException("Сервер не поддерживает UID-адресацию писем.")
+                val message = uidFolder.getMessageByUID(uid)
+                if (message != null) {
+                    message.setFlag(Flags.Flag.DELETED, true)
+                    folder.expunge()
+                }
+            } finally {
+                runCatching { folder.close(false) }
+            }
+        }
+    }
+
+    private fun findMessageUid(
+        folder: Folder,
+        uidFolder: UIDFolder?,
+        messageId: String,
+        excludeUid: Long?,
+    ): Long? {
+        if (uidFolder == null) return null
+        return runCatching {
+            folder.search(HeaderTerm("Message-ID", messageId))
+                .mapNotNull { candidate ->
+                    runCatching { uidFolder.getUID(candidate) }.getOrNull()
+                        ?.takeIf { it > 0 && it != excludeUid }
+                }
+                .maxOrNull()
+        }.getOrNull()
     }
 
     private suspend fun <T> ioOperation(block: () -> T): T = withContext(Dispatchers.IO) {
@@ -501,16 +781,29 @@ class MailService(
         subject: String,
         body: String,
         inReplyTo: String?,
+        messageId: String? = null,
+        draft: Boolean = false,
     ): MimeMessage {
         val safeRecipients = to.replace("\r", " ").replace("\n", " ").trim()
-        val recipients = try {
+        val parsedRecipients = try {
             InternetAddress.parse(safeRecipients, true)
         } catch (e: Exception) {
-            throw MailException("Проверьте адрес получателя.", e)
+            if (draft) {
+                emptyArray<InternetAddress>()
+            } else {
+                throw MailException("Проверьте адрес получателя.", e)
+            }
         }
-        if (recipients.isEmpty()) throw MailException("Не указан получатель.")
-        for (address in recipients) {
-            if (!address.address.contains('@')) throw MailException("Проверьте адрес получателя.")
+        val recipients = if (draft) {
+            parsedRecipients.filter { it.address?.contains('@') == true }.toTypedArray()
+        } else {
+            parsedRecipients
+        }
+        if (!draft) {
+            if (recipients.isEmpty()) throw MailException("Не указан получатель.")
+            for (address in recipients) {
+                if (!address.address.contains('@')) throw MailException("Проверьте адрес получателя.")
+            }
         }
         val message = MimeMessage(session)
         val personalName = connection.displayName.trim().ifEmpty { null }
@@ -520,9 +813,13 @@ class MailService(
             InternetAddress(connection.email)
         }
         message.setFrom(from)
-        message.setRecipients(Message.RecipientType.TO, recipients)
+        if (recipients.isNotEmpty()) {
+            message.setRecipients(Message.RecipientType.TO, recipients)
+        }
         val safeSubject = subject.replace("\r", " ").replace("\n", " ").trim()
-        message.setSubject(safeSubject.ifBlank { "(без темы)" }, "UTF-8")
+        if (!draft || safeSubject.isNotEmpty()) {
+            message.setSubject(safeSubject.ifBlank { "(без темы)" }, "UTF-8")
+        }
         message.setText(body, "UTF-8")
         val replyTo = inReplyTo
             ?.replace("\r", "")
@@ -534,6 +831,13 @@ class MailService(
             message.setHeader("References", replyTo)
         }
         message.saveChanges()
+        // saveChanges() генерирует собственный Message-ID, поэтому стабильный
+        // идентификатор черновика ставим после него.
+        if (messageId != null) message.setHeader("Message-ID", messageId)
+        if (draft) {
+            message.setFlag(Flags.Flag.DRAFT, true)
+            message.setFlag(Flags.Flag.SEEN, true)
+        }
         return message
     }
 

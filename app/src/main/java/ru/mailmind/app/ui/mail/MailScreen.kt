@@ -94,6 +94,7 @@ fun MailScreen(
     viewModel: MailViewModel,
     onOpenMessage: (Long) -> Unit,
     onCompose: () -> Unit,
+    onEditDraft: (Long) -> Unit,
     onOpenAgent: () -> Unit,
     onAddAccount: () -> Unit,
 ) {
@@ -118,6 +119,7 @@ fun MailScreen(
     }
 
     val selectedFolderEntity = folders.firstOrNull { it.name == selectedFolder }
+    val isDraftFolder = selectedFolderEntity?.roleEnum == FolderRole.DRAFTS
     val title = selectedFolderEntity?.let { folderDisplayName(it) }
         ?: if (selectedFolder == MailRepository.INBOX) {
             FolderRole.INBOX.title
@@ -252,11 +254,13 @@ fun MailScreen(
                             title = when {
                                 searchQuery.isNotBlank() -> "Ничего не найдено"
                                 selectedCategory != null -> "В этой категории пока нет писем"
+                                isDraftFolder -> "Черновиков нет"
                                 else -> "Писем нет"
                             },
                             subtitle = when {
                                 searchQuery.isNotBlank() -> "Попробуйте изменить запрос."
                                 selectedCategory != null -> "Снимите фильтр категории, чтобы увидеть все письма папки."
+                                isDraftFolder -> "Нажмите «Написать», чтобы начать письмо. Черновик сохранится здесь автоматически."
                                 else -> "Нажмите «Проверить почту», чтобы забрать новые письма с сервера."
                             },
                             actionLabel = if (searchQuery.isBlank() && selectedCategory == null) {
@@ -277,7 +281,13 @@ fun MailScreen(
                         contentPadding = PaddingValues(bottom = 96.dp),
                     ) {
                         items(messages, key = { it.id }) { message ->
-                            MessageRow(message = message, onClick = { onOpenMessage(message.id) })
+                            MessageRow(
+                                message = message,
+                                onClick = {
+                                    if (isDraftFolder) onEditDraft(message.id)
+                                    else onOpenMessage(message.id)
+                                },
+                            )
                             HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
                         }
                     }

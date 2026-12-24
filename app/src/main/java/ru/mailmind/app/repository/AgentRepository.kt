@@ -1,19 +1,25 @@
 package ru.mailmind.app.repository
 
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import ru.mailmind.app.ai.AiClassifier
 import ru.mailmind.app.ai.AiException
 import ru.mailmind.app.ai.AiResponseException
 import ru.mailmind.app.ai.LocalClassifier
+import ru.mailmind.app.data.AccountEntity
+import ru.mailmind.app.data.FolderDao
 import ru.mailmind.app.data.MessageDao
 import ru.mailmind.app.data.MessageEntity
 import ru.mailmind.app.data.SettingsStore
+import ru.mailmind.app.model.AiBackend
+import ru.mailmind.app.model.AutoSortPolicy
 import ru.mailmind.app.model.ClassificationInput
 import ru.mailmind.app.model.ClassificationResult
-import ru.mailmind.app.model.AutoSortPolicy
 import ru.mailmind.app.model.MailCategory
+import ru.mailmind.app.model.MailProvider
+import ru.mailmind.app.model.aiFolderNameFor
 
 data class AgentResult(
     val processed: Int,
@@ -25,6 +31,8 @@ data class AgentResult(
 
 class AgentRepository(
     private val messageDao: MessageDao,
+    private val folderDao: FolderDao,
+    private val accountRepository: AccountRepository,
     private val settings: SettingsStore,
     private val aiClassifier: AiClassifier,
     private val localClassifier: LocalClassifier,
@@ -42,6 +50,8 @@ class AgentRepository(
         limit: Int = PROCESS_LIMIT,
         autoSort: Boolean = false,
     ): AgentResult = mutex.withLock {
+        val account = accountRepository.getAccount(accountId)
+            ?: return@withLock AgentResult(0, 0, 0, "Почтовый ящик не найден.")
         val config = settings.aiConfig()
         val unclassified = messageDao.getUnclassified(accountId, MailRepository.INBOX, limit)
         val candidates = if (config != null) {
@@ -67,9 +77,10 @@ class AgentRepository(
         var error: String? = null
         val results = mutableMapOf<Long, ClassificationResult>()
         val byId = candidates.associateBy { it.id }
+        val batchSize = if (config?.backend == AiBackend.LOCAL) LOCAL_AI_BATCH_SIZE else AI_BATCH_SIZE
         try {
             if (config != null) {
-                for (chunk in candidates.chunked(AI_BATCH_SIZE)) {
+                for (chunk in candidates.chunked(batchSize)) {
                     val inputs = chunk.map { it.toInput(includeBody = config.sendBodies) }
                     val chunkResults = try {
                         aiClassifier.classify(config, inputs)
@@ -100,25 +111,12 @@ class AgentRepository(
             }
 
             if (autoSort && config != null && results.isNotEmpty()) {
-                val ensuredFolders = mutableSetOf<String>()
-                for ((id, result) in results) {
-                    val message = byId[id] ?: continue
-                    if (!isAutoSortable(result, message)) continue
-                    val target = result.category.aiFolderName
-                    if (ensuredFolders.add(target)) {
-                        val ensured = mailRepository.ensureFolder(accountId, target)
-                        if (ensured.isFailure) {
-                            if (error == null) error = ensured.exceptionOrNull()?.message
-                            continue
-                        }
-                    }
-                    val moveResult = mailRepository.moveMessage(accountId, id, target)
-                    if (moveResult.isSuccess) {
-                        moved += 1
-                    } else if (error == null) {
-                        error = moveResult.exceptionOrNull()?.message
-                    }
+                val pairs = results.mapNotNull { (id, result) ->
+                    byId[id]?.let { it to result }
                 }
+                val outcome = autoSortMessages(account, pairs)
+                moved = outcome.moved
+                if (outcome.error != null) error = joinErrors(error, outcome.error)
             }
             AgentResult(
                 processed = processed,
@@ -138,6 +136,91 @@ class AgentRepository(
                 usedAi = config != null,
             )
         }
+    }
+
+    /**
+     * Однократно применяет автосортировку к письмам, которые ИИ уже разметил.
+     * Нужна, если автосортировку включили после классификации или на другом ящике.
+     */
+    suspend fun applyAutoSortToClassified(
+        accountId: Long,
+        limit: Int = AUTO_SORT_SCAN_LIMIT,
+    ): AgentResult = mutex.withLock {
+        val account = accountRepository.getAccount(accountId)
+            ?: return@withLock AgentResult(0, 0, 0, "Почтовый ящик не найден.")
+        val messages = messageDao.getAiClassifiedForSort(accountId, MailRepository.INBOX, limit)
+        if (messages.isEmpty()) {
+            return@withLock AgentResult(0, 0, 0, null, usedAi = true)
+        }
+        val pairs = messages.mapNotNull { message ->
+            val category = message.categoryEnum ?: return@mapNotNull null
+            val result = ClassificationResult(
+                id = message.id,
+                importance = message.importance,
+                category = category,
+                needsReply = message.needsReply,
+                summary = message.summary.orEmpty(),
+                reason = message.reason.orEmpty(),
+                confidence = message.confidence ?: 0.0,
+            )
+            message to result
+        }
+        val outcome = autoSortMessages(account, pairs)
+        AgentResult(
+            processed = 0,
+            moved = outcome.moved,
+            failed = 0,
+            error = outcome.error,
+            usedAi = true,
+        )
+    }
+
+    private suspend fun autoSortMessages(
+        account: AccountEntity,
+        candidates: List<Pair<MessageEntity, ClassificationResult>>,
+    ): SortOutcome {
+        val grouped = LinkedHashMap<String, MutableList<Long>>()
+        for ((message, result) in candidates) {
+            if (!isAutoSortable(result, message)) continue
+            val target = resolveFolderName(account, result.category)
+            grouped.getOrPut(target) { mutableListOf() } += message.id
+        }
+        var moved = 0
+        var error: String? = null
+        val yandex = account.providerEnum == MailProvider.YANDEX
+        for ((index, entry) in grouped.entries.withIndex()) {
+            val (target, ids) = entry
+            val moveResult = mailRepository.moveMessages(account.id, ids, target)
+            if (moveResult.isSuccess) {
+                moved += moveResult.getOrThrow().moved
+            } else {
+                error = moveResult.exceptionOrNull()?.message
+                    ?: "Не удалось перенести письма в папку «$target»."
+                break
+            }
+            // Яндекс ограничивает частоту подключений: не открываем следующее
+            // соединение сразу после предыдущего.
+            if (yandex && index < grouped.size - 1) delay(YANDEX_BATCH_PAUSE_MS)
+        }
+        return SortOutcome(moved, error)
+    }
+
+    private suspend fun resolveFolderName(account: AccountEntity, category: MailCategory): String {
+        if (account.providerEnum == MailProvider.YANDEX) {
+            // Если старые длинные папки всё же успели создаться, переиспользуем их.
+            val legacy = folderDao.getFolder(account.id, category.aiFolderName)
+            if (legacy != null) return legacy.name
+        }
+        return category.aiFolderNameFor(account.providerEnum)
+    }
+
+    private data class SortOutcome(val moved: Int, val error: String?)
+
+    private fun joinErrors(first: String?, second: String?): String? = when {
+        first.isNullOrBlank() -> second
+        second.isNullOrBlank() -> first
+        first.contains(second) -> first
+        else -> "$first; $second"
     }
 
     private suspend fun save(id: Long, result: ClassificationResult, source: String) {
@@ -185,6 +268,9 @@ class AgentRepository(
     companion object {
         const val PROCESS_LIMIT = 40
         const val AI_BATCH_SIZE = 10
+        const val LOCAL_AI_BATCH_SIZE = 4
+        const val AUTO_SORT_SCAN_LIMIT = 300
+        private const val YANDEX_BATCH_PAUSE_MS = 700L
         const val IMPORTANT_THRESHOLD = AutoSortPolicy.IMPORTANT_THRESHOLD
         const val AUTO_SORT_MIN_CONFIDENCE = AutoSortPolicy.MIN_CONFIDENCE
         const val SOURCE_AI = "AI"

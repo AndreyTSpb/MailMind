@@ -2,7 +2,11 @@ package ru.mailmind.app.mail
 
 import com.icegreen.greenmail.util.GreenMail
 import com.icegreen.greenmail.util.ServerSetupTest
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import org.junit.AfterClass
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -155,6 +159,172 @@ class MailServiceIntegrationTest {
             includeFolders = false,
         )
         assertTrue(inboxAfterMove.messages.isEmpty())
+    }
+
+    @Test
+    fun movesSeveralMessagesInOneBatchAndReportsMissingUids() = runBlocking {
+        service.sendMessage(connection, PASSWORD, USER, "Первое письмо", "Текст 1", null)
+        service.sendMessage(connection, PASSWORD, USER, "Второе письмо", "Текст 2", null)
+        val sync = service.syncFolder(
+            connection = connection,
+            password = PASSWORD,
+            folderName = "INBOX",
+            sinceUid = 0,
+            knownUidValidity = null,
+            limit = 40,
+            includeFolders = true,
+        )
+        assertEquals(2, sync.messages.size)
+
+        val uids = sync.messages.map { it.uid }
+        val moved = service.moveMessages(
+            connection = connection,
+            password = PASSWORD,
+            sourceFolder = "INBOX",
+            targetFolder = "MailMind-Batch",
+            uids = uids,
+        )
+        assertEquals(2, moved.movedUids.size)
+        assertTrue(moved.missingUids.isEmpty())
+        assertTrue(moved.movedUids.values.all { it != null && it > 0 })
+
+        val target = service.syncFolder(
+            connection = connection,
+            password = PASSWORD,
+            folderName = "MailMind-Batch",
+            sinceUid = 0,
+            knownUidValidity = null,
+            limit = 40,
+            includeFolders = false,
+        )
+        assertEquals(
+            setOf("Первое письмо", "Второе письмо"),
+            target.messages.map { it.subject }.toSet(),
+        )
+        val inboxAfterMove = service.syncFolder(
+            connection = connection,
+            password = PASSWORD,
+            folderName = "INBOX",
+            sinceUid = 0,
+            knownUidValidity = null,
+            limit = 40,
+            includeFolders = false,
+        )
+        assertTrue(inboxAfterMove.messages.isEmpty())
+
+        val missing = service.moveMessages(
+            connection = connection,
+            password = PASSWORD,
+            sourceFolder = "INBOX",
+            targetFolder = "MailMind-Batch",
+            uids = listOf(999_999L),
+        )
+        assertTrue(missing.movedUids.isEmpty())
+        assertEquals(setOf(999_999L), missing.missingUids)
+    }
+
+    @Test
+    fun idleInboxNotifiesAboutNewMessageAndStopsWhenClosed() = runBlocking {
+        val handle = ImapIdleHandle()
+        val ready = CompletableDeferred<Unit>()
+        val event = CompletableDeferred<Unit>()
+        val job = launch(Dispatchers.IO) {
+            service.idleInbox(
+                connection = connection,
+                password = PASSWORD,
+                handle = handle,
+                onReady = { ready.complete(Unit) },
+                onEvent = { event.complete(Unit) },
+            )
+        }
+        try {
+            withTimeout(30_000) { ready.await() }
+            service.sendMessage(
+                connection = connection,
+                password = PASSWORD,
+                to = USER,
+                subject = "Push-письмо",
+                body = "Пришло в режиме IDLE",
+                inReplyTo = null,
+            )
+            withTimeout(30_000) { event.await() }
+        } finally {
+            handle.close()
+        }
+        withTimeout(10_000) { job.join() }
+        assertTrue("IDLE должен завершиться после close", job.isCompleted)
+        assertFalse("IDLE не должен падать с ошибкой", job.isCancelled)
+    }
+
+    @Test
+    fun savesUpdatesAndDeletesDraftOnServer() = runBlocking {
+        service.ensureFolder(connection, PASSWORD, "Drafts")
+        val draftMessageId = "<draft-test-1@mailmind.local>"
+        val first = service.saveDraft(
+            connection = connection,
+            password = PASSWORD,
+            folderName = "Drafts",
+            oldUid = null,
+            messageId = draftMessageId,
+            to = "recipient@example.com",
+            subject = "Черновик ответа",
+            body = "Первая версия текста",
+            inReplyTo = "<original@example.com>",
+        )
+        assertTrue(first.uid > 0)
+        val firstDrafts = service.syncFolder(
+            connection = connection,
+            password = PASSWORD,
+            folderName = "Drafts",
+            sinceUid = 0,
+            knownUidValidity = null,
+            limit = 40,
+            includeFolders = false,
+        )
+        assertEquals(1, firstDrafts.messages.size)
+        val firstDraft = firstDrafts.messages.single()
+        assertEquals("Черновик ответа", firstDraft.subject)
+        assertTrue(firstDraft.bodyText.contains("Первая версия"))
+        assertEquals("recipient@example.com", firstDraft.to)
+        assertEquals(draftMessageId, firstDraft.messageId)
+
+        val second = service.saveDraft(
+            connection = connection,
+            password = PASSWORD,
+            folderName = "Drafts",
+            oldUid = first.uid,
+            messageId = draftMessageId,
+            to = "",
+            subject = "Черновик ответа",
+            body = "Вторая версия текста",
+            inReplyTo = "<original@example.com>",
+        )
+        assertTrue(second.uid > 0)
+        val secondDrafts = service.syncFolder(
+            connection = connection,
+            password = PASSWORD,
+            folderName = "Drafts",
+            sinceUid = 0,
+            knownUidValidity = null,
+            limit = 40,
+            includeFolders = false,
+        )
+        assertEquals(1, secondDrafts.messages.size)
+        assertEquals(second.uid, secondDrafts.messages.single().uid)
+        assertTrue(secondDrafts.messages.single().bodyText.contains("Вторая версия"))
+        assertTrue(secondDrafts.messages.single().to.isBlank())
+
+        service.deleteDraft(connection, PASSWORD, "Drafts", second.uid)
+        val afterDelete = service.syncFolder(
+            connection = connection,
+            password = PASSWORD,
+            folderName = "Drafts",
+            sinceUid = 0,
+            knownUidValidity = null,
+            limit = 40,
+            includeFolders = false,
+        )
+        assertTrue(afterDelete.messages.isEmpty())
     }
 
     companion object {

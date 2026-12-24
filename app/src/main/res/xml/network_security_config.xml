@@ -1,4 +1,18 @@
 <?xml version="1.0" encoding="utf-8"?>
 <network-security-config>
-    <base-config cleartextTrafficPermitted="false" />
+    <!-- HTTP разрешён только приложению для локальных ИИ-серверов (llama.cpp, Ollama).
+         AiEndpointPolicy пускает http:// только на localhost и адреса локальной сети. -->
+    <base-config cleartextTrafficPermitted="true" />
+
+    <!-- GigaChat использует сертификаты НУЦ Минцифры. Доверяем им только для его доменов. -->
+    <domain-config cleartextTrafficPermitted="false">
+        <domain includeSubdomains="false">api.giga.chat</domain>
+        <domain includeSubdomains="false">ngw.devices.sberbank.ru</domain>
+        <domain includeSubdomains="false">gigachat.devices.sberbank.ru</domain>
+        <trust-anchors>
+            <certificates src="@raw/russian_trusted_root_ca" />
+            <certificates src="@raw/russian_trusted_sub_ca" />
+            <certificates src="system" />
+        </trust-anchors>
+    </domain-config>
 </network-security-config>

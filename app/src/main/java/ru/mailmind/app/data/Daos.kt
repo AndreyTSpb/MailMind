@@ -142,6 +142,17 @@ interface MessageDao {
     suspend fun getLocalClassified(accountId: Long, folder: String, limit: Int): List<MessageEntity>
 
     @Query(
+        "SELECT * FROM messages WHERE accountId = :accountId AND folder = :folder " +
+            "AND category IS NOT NULL AND classificationSource = 'AI' " +
+            "ORDER BY receivedAt DESC LIMIT :limit",
+    )
+    suspend fun getAiClassifiedForSort(
+        accountId: Long,
+        folder: String,
+        limit: Int,
+    ): List<MessageEntity>
+
+    @Query(
         "SELECT COUNT(*) FROM messages WHERE accountId = :accountId AND folder = :folder " +
             "AND category IS NULL",
     )

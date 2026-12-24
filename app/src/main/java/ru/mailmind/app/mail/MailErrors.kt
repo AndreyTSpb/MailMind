@@ -1,12 +1,13 @@
 package ru.mailmind.app.mail
 
 import java.net.ConnectException
+import java.net.SocketException
 import java.net.SocketTimeoutException
 import java.net.UnknownHostException
 import javax.mail.AuthenticationFailedException
 import javax.net.ssl.SSLException
 
-class MailException(message: String, cause: Throwable? = null) : Exception(message, cause)
+open class MailException(message: String, cause: Throwable? = null) : Exception(message, cause)
 
 object MailErrors {
     fun userMessage(error: Throwable): String {
@@ -37,12 +38,47 @@ object MailErrors {
                     "Mail.ru, Gmail и Яндекс не принимают основной пароль."
             text.contains("too many") && (text.contains("login") || text.contains("attempt")) ->
                 "Слишком много попыток входа. Подождите несколько минут и повторите."
+            text.contains("too many connections") || text.contains("connection limit") ->
+                "Почтовый сервер временно ограничил число подключений. Подождите минуту и повторите."
             error is ConnectException || text.contains("connection refused") || text.contains("couldn't connect") ->
                 "Не удалось подключиться к серверу. Проверьте адрес и порт."
+            error is SocketException ||
+                text.contains("connection reset") ||
+                text.contains("connection abort") ||
+                text.contains("broken pipe") ||
+                text.contains("problems with connection") ||
+                text.contains("connection failure") ||
+                text.contains("connection closed") ||
+                text.contains("unexpected end of stream") ||
+                text.contains("* bye") ->
+                "Соединение с почтовым сервером внезапно прервано. Подождите немного и повторите."
             else -> {
                 val message = chain.firstNotNullOfOrNull { it.message?.takeIf(String::isNotBlank) }
                 if (message == null) "Ошибка почтового сервера." else "Ошибка почтового сервера: ${message.take(300)}"
             }
         }
     }
+
+    /** Обрыв соединения или таймаут, после которого имеет смысл один повтор. */
+    fun isTransientConnectionError(error: Throwable?): Boolean {
+        if (error == null) return false
+        val chain = generateSequence(error) { it.cause }.toList()
+        if (chain.any { it is SocketException || it is SocketTimeoutException }) return true
+        val text = chain.mapNotNull { it.message }.joinToString(" | ").lowercase()
+        return TRANSIENT_MARKERS.any { text.contains(it) }
+    }
+
+    private val TRANSIENT_MARKERS = listOf(
+        "connection reset",
+        "connection abort",
+        "broken pipe",
+        "problems with connection",
+        "connection failure",
+        "connection closed",
+        "unexpected end of stream",
+        "timed out",
+        "timeout",
+        "socketexception",
+        "* bye",
+    )
 }

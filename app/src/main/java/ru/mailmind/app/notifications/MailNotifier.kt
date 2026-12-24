@@ -13,37 +13,40 @@ import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.ContextCompat
 import ru.mailmind.app.R
 import ru.mailmind.app.data.MessageEntity
-import ru.mailmind.app.repository.AgentRepository
 
 class MailNotifier(private val context: Context) {
     private val manager = context.getSystemService(NotificationManager::class.java)
 
     init {
-        createChannel()
+        val channel = NotificationChannel(
+            CHANNEL_ID,
+            "Новые письма",
+            NotificationManager.IMPORTANCE_HIGH,
+        ).apply {
+            description = "Уведомления о новых письмах MailMind."
+        }
+        manager.createNotificationChannel(channel)
     }
 
-    fun notifyImportant(messages: List<MessageEntity>) {
-        val important = messages.filter {
-            !it.isSeen && it.importance >= AgentRepository.IMPORTANT_THRESHOLD
-        }.sortedByDescending { it.importance }
-        if (important.isEmpty()) return
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
-            ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) !=
-            PackageManager.PERMISSION_GRANTED
-        ) {
-            return
-        }
-        if (!NotificationManagerCompat.from(context).areNotificationsEnabled()) return
+    /**
+     * По умолчанию уведомляет о каждом новом непрочитанном письме. Режим
+     * onlyImportant оставляет только письма с оценкой важности ИИ не ниже 70.
+     */
+    fun notifyNewMessages(messages: List<MessageEntity>, onlyImportant: Boolean) {
+        val fresh = NotificationPolicy.select(messages, onlyImportant)
+        if (fresh.isEmpty()) return
+        if (notificationProblem() != null) return
 
-        val lines = important.take(3).joinToString("\n") { message ->
+        val lines = fresh.take(4).joinToString("\n") { message ->
             val sender = message.fromName.ifBlank { message.fromAddress }
             "$sender: ${message.subject.ifBlank { "(без темы)" }}"
         }
-        val title = if (important.size == 1) "Важное письмо" else "Важных писем: ${important.size}"
+        val first = fresh.first()
+        val sender = first.fromName.ifBlank { first.fromAddress }.ifBlank { "Неизвестный отправитель" }
         val builder = NotificationCompat.Builder(context, CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_stat_mail)
-            .setContentTitle(title)
-            .setContentText(important.first().let { "${it.fromName.ifBlank { it.fromAddress }}: ${it.subject}" })
+            .setContentTitle(NotificationPolicy.title(fresh.size, onlyImportant))
+            .setContentText("$sender: ${first.subject.ifBlank { "(без темы)" }}")
             .setStyle(NotificationCompat.BigTextStyle().bigText(lines))
             .setAutoCancel(true)
             .setPriority(NotificationCompat.PRIORITY_HIGH)
@@ -57,7 +60,63 @@ class MailNotifier(private val context: Context) {
             )
             builder.setContentIntent(pending)
         }
-        NotificationManagerCompat.from(context).notify(NOTIFICATION_ID, builder.build())
+        try {
+            NotificationManagerCompat.from(context).notify(NOTIFICATION_ID, builder.build())
+        } catch (_: SecurityException) {
+            // Разрешение могли отозвать между проверкой и показом.
+        }
+    }
+
+    /** Проверка, что Android действительно разрешает показать уведомление. */
+    fun notificationProblem(): String? {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) !=
+            PackageManager.PERMISSION_GRANTED
+        ) {
+            return "Android не разрешил MailMind показывать уведомления. Включите их в настройках " +
+                "уведомлений приложения."
+        }
+        if (!NotificationManagerCompat.from(context).areNotificationsEnabled()) {
+            return "Уведомления MailMind выключены в системных настройках Android."
+        }
+        val channel = manager.getNotificationChannel(CHANNEL_ID)
+        if (channel != null && channel.importance == NotificationManager.IMPORTANCE_NONE) {
+            return "Канал «Новые письма» выключен в системных настройках приложения."
+        }
+        return null
+    }
+
+    /** Показывает тестовое уведомление и возвращает текст для показа пользователю. */
+    fun testNotification(): String {
+        notificationProblem()?.let { return it }
+        val builder = NotificationCompat.Builder(context, CHANNEL_ID)
+            .setSmallIcon(R.drawable.ic_stat_mail)
+            .setContentTitle("Проверка уведомлений MailMind")
+            .setContentText("Если вы видите это уведомление, всё работает.")
+            .setStyle(
+                NotificationCompat.BigTextStyle().bigText(
+                    "Если вы видите это уведомление, значит Android разрешает MailMind " +
+                        "показывать уведомления. Новые письма будут приходить так же.",
+                ),
+            )
+            .setAutoCancel(true)
+            .setPriority(NotificationCompat.PRIORITY_HIGH)
+            .setCategory(NotificationCompat.CATEGORY_EMAIL)
+        launcherIntent()?.let { intent ->
+            val pending = PendingIntent.getActivity(
+                context,
+                101,
+                intent,
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+            )
+            builder.setContentIntent(pending)
+        }
+        return try {
+            NotificationManagerCompat.from(context).notify(TEST_NOTIFICATION_ID, builder.build())
+            "Тестовое уведомление отправлено. Проверьте шторку уведомлений."
+        } catch (_: SecurityException) {
+            "Android запретил показ уведомлений приложению."
+        }
     }
 
     private fun launcherIntent(): Intent? {
@@ -67,19 +126,9 @@ class MailNotifier(private val context: Context) {
         }
     }
 
-    private fun createChannel() {
-        val channel = NotificationChannel(
-            CHANNEL_ID,
-            "Важная почта",
-            NotificationManager.IMPORTANCE_HIGH,
-        ).apply {
-            description = "Уведомления о важных письмах, которые ИИ-агент оценил не ниже 70 из 100."
-        }
-        manager.createNotificationChannel(channel)
-    }
-
     companion object {
         const val CHANNEL_ID = "important_mail"
         const val NOTIFICATION_ID = 1001
+        const val TEST_NOTIFICATION_ID = 1003
     }
 }

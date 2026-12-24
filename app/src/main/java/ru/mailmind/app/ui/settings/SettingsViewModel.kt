@@ -13,10 +13,14 @@ import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import ru.mailmind.app.AppContainer
+import ru.mailmind.app.ai.AiEndpointPolicy
 import ru.mailmind.app.ai.AiPresets
 import ru.mailmind.app.data.AccountEntity
 import ru.mailmind.app.data.SettingsStore
+import ru.mailmind.app.model.AiBackend
 import ru.mailmind.app.model.AiConfig
+import ru.mailmind.app.sync.PushSyncStatus
+import ru.mailmind.app.sync.PushSyncStatusHolder
 
 data class SettingsUiState(
     val presetId: String = "deepseek",
@@ -26,9 +30,12 @@ data class SettingsUiState(
     val aiEnabled: Boolean = false,
     val sendBodies: Boolean = true,
     val instructions: String = "",
+    val gigaScope: String = SettingsStore.DEFAULT_GIGA_SCOPE,
     val hasAiKey: Boolean = false,
     val backgroundSync: Boolean = true,
+    val idleSync: Boolean = true,
     val notificationsEnabled: Boolean = true,
+    val notifyOnlyImportant: Boolean = false,
     val testing: Boolean = false,
     val saving: Boolean = false,
     val aiStatus: String? = null,
@@ -42,6 +49,7 @@ class SettingsViewModel(private val container: AppContainer) : ViewModel() {
     val accounts: StateFlow<List<AccountEntity>> = accountRepository.observeAccounts()
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
     val activeAccountId: StateFlow<Long> = settings.activeAccountId
+    val pushStatus: StateFlow<PushSyncStatus> = PushSyncStatusHolder.state
 
     private val _ui = MutableStateFlow(SettingsUiState())
     val ui: StateFlow<SettingsUiState> = _ui.asStateFlow()
@@ -54,18 +62,22 @@ class SettingsViewModel(private val container: AppContainer) : ViewModel() {
     }
 
     fun reload() {
+        val presetId = settings.aiPresetId()
         _ui.update {
             it.copy(
-                presetId = settings.aiPresetId(),
+                presetId = presetId,
                 baseUrl = settings.aiBaseUrl(),
                 model = settings.aiModel(),
                 apiKeyInput = "",
                 aiEnabled = settings.isAiEnabled(),
                 sendBodies = settings.sendBodies(),
                 instructions = settings.aiInstructions(),
-                hasAiKey = settings.hasAiKey(),
+                gigaScope = settings.gigaScope(),
+                hasAiKey = settings.hasAiKey(presetId),
                 backgroundSync = settings.backgroundSync(),
+                idleSync = settings.idleSyncEnabled(),
                 notificationsEnabled = settings.notificationsEnabled(),
+                notifyOnlyImportant = settings.notifyOnlyImportant(),
                 aiStatus = null,
                 aiError = null,
             )
@@ -79,7 +91,10 @@ class SettingsViewModel(private val container: AppContainer) : ViewModel() {
                 presetId = preset.id,
                 baseUrl = preset.baseUrl,
                 model = preset.model,
+                apiKeyInput = "",
+                hasAiKey = settings.hasAiKey(preset.id),
                 aiError = null,
+                aiStatus = null,
             )
         }
     }
@@ -90,40 +105,45 @@ class SettingsViewModel(private val container: AppContainer) : ViewModel() {
     fun onAiEnabledChange(value: Boolean) = _ui.update { it.copy(aiEnabled = value, aiError = null) }
     fun onSendBodiesChange(value: Boolean) = _ui.update { it.copy(sendBodies = value) }
     fun onInstructionsChange(value: String) = _ui.update { it.copy(instructions = value) }
+    fun onGigaScopeChange(value: String) = _ui.update { it.copy(gigaScope = value, aiError = null) }
 
     fun saveAi() {
         val state = _ui.value
+        val preset = AiPresets.byId(state.presetId)
         val baseUrl = state.baseUrl.trim()
         val model = state.model.trim()
         val keyInput = state.apiKeyInput.trim()
-        if (!baseUrl.startsWith("https://", ignoreCase = true)) {
-            _ui.update { it.copy(aiError = "Адрес API должен начинаться с https://.") }
+        AiEndpointPolicy.validate(baseUrl, preset.backend)?.let { problem ->
+            _ui.update { it.copy(aiError = problem) }
             return
         }
         if (model.isBlank()) {
             _ui.update { it.copy(aiError = "Укажите имя модели.") }
             return
         }
-        if (state.aiEnabled && keyInput.isBlank() && !settings.hasAiKey()) {
-            _ui.update { it.copy(aiError = "Укажите API-ключ или выключите использование ИИ.") }
+        if (state.aiEnabled && preset.keyRequired && keyInput.isBlank() && !settings.hasAiKey(preset.id)) {
+            _ui.update {
+                it.copy(aiError = "Не заполнен ключ доступа к ИИ. Укажите его или выключите использование ИИ.")
+            }
             return
         }
         _ui.update { it.copy(saving = true, aiError = null, aiStatus = null) }
         try {
             settings.saveAiSettings(
-                presetId = state.presetId,
+                presetId = preset.id,
                 baseUrl = baseUrl,
                 model = model,
                 apiKey = keyInput.takeIf { it.isNotBlank() },
                 enabled = state.aiEnabled,
                 sendBodies = state.sendBodies,
                 instructions = state.instructions,
+                gigaScope = state.gigaScope,
             )
             _ui.update {
                 it.copy(
                     saving = false,
                     apiKeyInput = "",
-                    hasAiKey = settings.hasAiKey(),
+                    hasAiKey = settings.hasAiKey(preset.id),
                     aiStatus = if (settings.isAiActive()) {
                         "Настройки сохранены. ИИ включён."
                     } else {
@@ -143,13 +163,22 @@ class SettingsViewModel(private val container: AppContainer) : ViewModel() {
     }
 
     fun clearAiKey() {
-        settings.clearAiKey()
+        val state = _ui.value
+        val preset = AiPresets.byId(state.presetId)
+        settings.clearAiKey(preset.id)
+        val stillHasKey = settings.hasAiKey(preset.id)
+        val mustDisable = preset.backend != AiBackend.LOCAL && !stillHasKey
+        if (mustDisable) settings.setAiEnabled(false)
         _ui.update {
             it.copy(
                 apiKeyInput = "",
-                hasAiKey = false,
-                aiEnabled = false,
-                aiStatus = "API-ключ удалён. Используется локальный фильтр.",
+                hasAiKey = stillHasKey,
+                aiEnabled = if (mustDisable) false else it.aiEnabled,
+                aiStatus = if (mustDisable) {
+                    "Ключ удалён. Используется локальный фильтр."
+                } else {
+                    "Ключ удалён."
+                },
                 aiError = null,
             )
         }
@@ -157,19 +186,20 @@ class SettingsViewModel(private val container: AppContainer) : ViewModel() {
 
     fun testAi() {
         val state = _ui.value
+        val preset = AiPresets.byId(state.presetId)
         val baseUrl = state.baseUrl.trim()
         val model = state.model.trim()
-        val key = state.apiKeyInput.trim().ifBlank { settings.storedAiApiKey() }
-        if (!baseUrl.startsWith("https://", ignoreCase = true)) {
-            _ui.update { it.copy(aiError = "Адрес API должен начинаться с https://.") }
+        val key = state.apiKeyInput.trim().ifBlank { settings.storedAiApiKey(preset.id) }.orEmpty()
+        AiEndpointPolicy.validate(baseUrl, preset.backend)?.let { problem ->
+            _ui.update { it.copy(aiError = problem) }
             return
         }
         if (model.isBlank()) {
             _ui.update { it.copy(aiError = "Укажите имя модели.") }
             return
         }
-        if (key.isNullOrBlank()) {
-            _ui.update { it.copy(aiError = "Сначала укажите API-ключ.") }
+        if (preset.keyRequired && key.isBlank()) {
+            _ui.update { it.copy(aiError = "Сначала укажите ключ для выбранного ИИ-сервиса.") }
             return
         }
         _ui.update { it.copy(testing = true, aiError = null, aiStatus = null) }
@@ -182,6 +212,8 @@ class SettingsViewModel(private val container: AppContainer) : ViewModel() {
                         apiKey = key,
                         sendBodies = state.sendBodies,
                         instructions = state.instructions,
+                        backend = preset.backend,
+                        gigaScope = state.gigaScope,
                     ),
                 )
                 _ui.update {
@@ -210,9 +242,31 @@ class SettingsViewModel(private val container: AppContainer) : ViewModel() {
         _ui.update { it.copy(backgroundSync = value) }
     }
 
+    fun setIdleSync(value: Boolean) {
+        settings.setIdleSyncEnabled(value)
+        container.applyIdleSyncSetting()
+        // При выключенном push обычная проверка каждые 15 минут должна остаться
+        // (если пользователь не выключил её отдельным переключателем).
+        if (settings.backgroundSync()) {
+            container.applyBackgroundSyncSetting(true)
+        }
+        _ui.update { it.copy(idleSync = value) }
+    }
+
     fun setNotificationsEnabled(value: Boolean) {
         settings.setNotificationsEnabled(value)
         _ui.update { it.copy(notificationsEnabled = value) }
+    }
+
+    fun setNotifyOnlyImportant(value: Boolean) {
+        settings.setNotifyOnlyImportant(value)
+        _ui.update { it.copy(notifyOnlyImportant = value) }
+    }
+
+    fun testNotification() {
+        viewModelScope.launch {
+            _messages.tryEmit(container.notifier.testNotification())
+        }
     }
 
     fun selectAccount(id: Long) {
