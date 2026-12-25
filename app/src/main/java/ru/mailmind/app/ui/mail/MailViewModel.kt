@@ -3,7 +3,9 @@ package ru.mailmind.app.ui.mail
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.async
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
@@ -193,35 +195,42 @@ class MailViewModel(private val container: AppContainer) : ViewModel() {
      * Удаляет письмо из списка. В обычной папке оно перемещается в «Корзину» с
      * возможностью вернуть; в «Корзине» — удаляется с сервера безвозвратно.
      */
-    fun deleteFromList(messageId: Long) {
-        if (!deletingIds.add(messageId)) return
-        viewModelScope.launch {
+    fun deleteFromList(messageId: Long): Deferred<Boolean>? {
+        if (!deletingIds.add(messageId)) return null
+        // Работа привязана к viewModelScope, поэтому продолжается, даже если
+        // пользователь уже ушёл с экрана. UI ждёт результат, чтобы вернуть строку
+        // на место только при ошибке.
+        return viewModelScope.async {
             try {
                 val message = mailRepository.getMessage(messageId)
                 if (message == null) {
                     _events.tryEmit("Письмо не найдено.")
-                    return@launch
-                }
-                val trashName = container.database.folderDao()
-                    .getByRole(message.accountId, FolderRole.TRASH.key)
-                    ?.name
-                val permanent = trashName != null && message.folder == trashName
-                val result = mailRepository.deleteMessage(message.accountId, messageId)
-                if (result.isSuccess) {
-                    if (permanent) {
-                        _events.tryEmit("Письмо удалено навсегда.")
-                    } else {
-                        _undoRequests.tryEmit(UndoDeleteRequest(messageId, message.folder))
-                    }
+                    false
                 } else {
-                    _events.tryEmit(
-                        result.exceptionOrNull()?.message ?: "Не удалось удалить письмо.",
-                    )
+                    val trashName = container.database.folderDao()
+                        .getByRole(message.accountId, FolderRole.TRASH.key)
+                        ?.name
+                    val permanent = trashName != null && message.folder == trashName
+                    val result = mailRepository.deleteMessage(message.accountId, messageId)
+                    if (result.isSuccess) {
+                        if (permanent) {
+                            _events.tryEmit("Письмо удалено навсегда.")
+                        } else {
+                            _undoRequests.tryEmit(UndoDeleteRequest(messageId, message.folder))
+                        }
+                        true
+                    } else {
+                        _events.tryEmit(
+                            result.exceptionOrNull()?.message ?: "Не удалось удалить письмо.",
+                        )
+                        false
+                    }
                 }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
                 _events.tryEmit(MailErrors.userMessage(e))
+                false
             } finally {
                 deletingIds.remove(messageId)
             }

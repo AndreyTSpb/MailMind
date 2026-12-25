@@ -316,11 +316,12 @@ fun MailScreen(
                                     if (isDraftFolder) onEditDraft(message.id)
                                     else onOpenMessage(message.id)
                                 },
-                                onDelete = {
+                                onSwipeDelete = {
                                     if (isTrashFolder) {
                                         messageToDeletePermanently = message
+                                        false
                                     } else {
-                                        viewModel.deleteFromList(message.id)
+                                        viewModel.deleteFromList(message.id)?.await() ?: false
                                     }
                                 },
                             )
@@ -532,23 +533,23 @@ private fun SwipeableMessageRow(
     message: MessageEntity,
     isTrashFolder: Boolean,
     onClick: () -> Unit,
-    onDelete: () -> Unit,
+    onSwipeDelete: suspend () -> Boolean,
 ) {
-    val currentOnDelete by rememberUpdatedState(onDelete)
+    val currentSwipeDelete by rememberUpdatedState(onSwipeDelete)
     val dismissState = rememberSwipeToDismissBoxState(
-        confirmValueChange = { value ->
-            if (value == SwipeToDismissBoxValue.EndToStart) {
-                // remember-состояние строки может пережить смену папки, поэтому
-                // всегда читаем актуальный обработчик (важно для подтверждения в «Корзине»).
-                currentOnDelete()
-                // Строка не должна «зависнуть» сдвинутой, если сервер вернёт ошибку.
-                // После успешного удаления она исчезнет из LazyColumn сама.
-                false
-            } else {
-                true
-            }
-        },
+        // Удаляем только при полном свайпе влево. Короткий сдвиг возвращает строку.
+        positionalThreshold = { totalDistance -> totalDistance * FULL_SWIPE_FRACTION },
     )
+    LaunchedEffect(dismissState.currentValue) {
+        if (dismissState.currentValue == SwipeToDismissBoxValue.EndToStart) {
+            // Строка остаётся сдвинутой, пока идёт запрос к серверу. При ошибке
+            // возвращаем её на место; после успеха она исчезнет из LazyColumn.
+            val deleted = currentSwipeDelete()
+            if (!deleted) {
+                dismissState.reset()
+            }
+        }
+    }
     SwipeToDismissBox(
         state = dismissState,
         enableDismissFromStartToEnd = false,
@@ -581,6 +582,8 @@ private fun SwipeableMessageRow(
         MessageRow(message = message, onClick = onClick)
     }
 }
+
+private const val FULL_SWIPE_FRACTION = 0.75f
 
 @Composable
 private fun MessageRow(message: MessageEntity, onClick: () -> Unit) {
