@@ -12,6 +12,25 @@ MailMind подключается к **Mail.ru**, **Gmail** и **Яндексу*
 На скриншотах — тестовые (демонстрационные) данные. Остальные экраны лежат в
 [`docs/screenshots`](docs/screenshots).
 
+## Что нового в 0.8.1
+
+- добавлен отдельный пресет **«GigaChat AI Studio»** для API-ключей из AI Studio:
+  OpenAI-совместимый адрес `https://api.aistudio.giga.chat/v1`, обычный заголовок
+  `Authorization: Bearer <API-ключ>`, без обмена на OAuth access token;
+- старый пресет переименован в **«GigaChat OAuth»**: он по-прежнему предназначен
+  для ключа авторизации (Basic) из проекта GigaChat API и получает access token
+  самостоятельно; API-ключи AI Studio и старые ключи авторизации не взаимозаменяемы;
+- в поле API-ключа теперь можно вставить значение вместе с префиксом `Bearer ` —
+  приложение не продублирует его в заголовке;
+- для AI Studio подставлены модель по умолчанию `GigaChat-4-708B-A41B` и подсказка
+  посмотреть точный список моделей через `GET /v1/models` (например, доступна
+  также `GigaChat-4-37B-A4B`);
+- если старый OAuth-пресет получает HTTP 401/403, сообщение подсказывает выбрать
+  «GigaChat AI Studio», когда используется ключ AI Studio.
+
+Обновление ставится поверх 0.8.0; схема базы данных и сохранённые ключи прежних
+пресетов не меняются. Для нового пресета ключ нужно ввести отдельно.
+
 ## Что нового в 0.8.0
 
 - в конце списка писем появилась кнопка **«Загрузить ещё»**: она догружает с сервера
@@ -224,8 +243,9 @@ Push включён по умолчанию; отключить его можн�
 - локальная база Room, поиск, фильтр по категориям, непрочитанные, звёздочки;
 - поиск по серверу в текущей папке (отправитель, тема, текст) через IMAP;
 - чтение письма, ответ, отправка через SMTP, перенос в папку, удаление в корзину;
-- ИИ-классификация через OpenAI-совместимый API (DeepSeek, OpenAI, OpenRouter),
-  GigaChat или локальный сервер (llama.cpp, Ollama, LM Studio);
+- ИИ-классификация через OpenAI-совместимый API (DeepSeek, OpenAI, OpenRouter,
+  GigaChat AI Studio), GigaChat OAuth или локальный сервер (llama.cpp, Ollama,
+  LM Studio);
 - кэш ИИ-разметки по RFC `Message-ID`: перенесённое письмо сохраняет категорию и
   важность без повторного обращения к ИИ, когда появляется с новым UID;
 - локальный резервный классификатор без сети;
@@ -261,11 +281,11 @@ $env:GRADLE_USER_HOME = 'C:\GradleUserHome'   # см. примечание ни�
 .\gradlew.bat :app:testDebugUnitTest :app:assembleDebug
 ```
 
-Готовый debug-APK: [`dist/MailMind-0.8.0-debug.apk`](dist/MailMind-0.8.0-debug.apk)
+Готовый debug-APK: [`dist/MailMind-0.8.1-debug.apk`](dist/MailMind-0.8.1-debug.apk)
 (он же собирается в `app/build/outputs/apk/debug/app-debug.apk`).
 
 ```powershell
-adb install -r dist/MailMind-0.8.0-debug.apk
+adb install -r dist/MailMind-0.8.1-debug.apk
 ```
 
 Debug-сборка устанавливается с пакетом `ru.mailmind.app.debug`. Release-сборка требует
@@ -307,7 +327,8 @@ IMAP и SMTP до сохранения ящика.
 
 Раздел **Настройки → ИИ-агент**:
 
-1. Выберите пресет DeepSeek, OpenAI, OpenRouter, GigaChat или «Локальный» либо
+1. Выберите пресет DeepSeek, OpenAI, OpenRouter, GigaChat OAuth, GigaChat AI Studio
+   или «Локальный» либо
    впишите свой эндпоинт и имя модели.
 2. Укажите ключ. Он шифруется на устройстве; при сохранении поле очищается, а
    повторный ввод не нужен. Для локального сервера ключ обычно не нужен.
@@ -321,11 +342,13 @@ IMAP и SMTP до сохранения ящика.
 Если ключ не указан или ИИ выключен, письма размечает локальный фильтр по ключевым словам
 и отправителям. Он работает офлайн и тоже обновляет категории, важность и подсказки.
 
-### GigaChat
+### GigaChat OAuth и GigaChat AI Studio
+
+**GigaChat OAuth** — старый GigaChat API с ключом авторизации:
 
 1. Создайте проект GigaChat API в [личном кабинете Studio](https://developers.sber.ru/studio/)
    и скопируйте **Authorization Key**.
-2. В настройках MailMind выберите пресет **GigaChat**, вставьте ключ и выберите scope:
+2. В настройках MailMind выберите пресет **GigaChat OAuth**, вставьте ключ и выберите scope:
    `GIGACHAT_API_PERS` для физлиц, `GIGACHAT_API_B2B` или `GIGACHAT_API_CORP` для
    бизнеса.
 3. Модель по умолчанию — `GigaChat`; можно указать `GigaChat-Pro`, `GigaChat-Max` или
@@ -335,6 +358,20 @@ IMAP и SMTP до сохранения ящика.
 истечении или ответе 401. Корневой и промежуточный сертификаты НУЦ Минцифры встроены в
 APK и подключены только для доменов GigaChat (`api.giga.chat`,
 `ngw.devices.sberbank.ru`, `gigachat.devices.sberbank.ru`).
+
+**GigaChat AI Studio** — ключи, созданные в AI Studio, и модели GigaChat 4:
+
+1. Получите API-ключ на [странице ключей AI Studio](https://aistudio.giga.chat/api-keys).
+2. Выберите в настройках пресет **GigaChat AI Studio** и вставьте ключ. Значение
+   можно вставить как есть или с префиксом `Bearer ` — приложение отправит его в
+   заголовке `Authorization: Bearer`.
+3. Адрес `https://api.aistudio.giga.chat/v1` подставляется автоматически. Модель по
+   умолчанию — `GigaChat-4-708B-A41B`; точный список доступных вашему ключу моделей
+   смотрите в ответе `GET /v1/models`, например там может быть `GigaChat-4-37B-A4B`.
+
+Это отдельный OpenAI-совместимый API: он не использует OAuth-обмен и не принимает
+Authorization Key старого GigaChat API. Наоборот, API-ключ AI Studio не подойдёт
+пресету GigaChat OAuth.
 
 ### Локальный ИИ (llama.cpp, Ollama, LM Studio)
 
@@ -590,7 +627,7 @@ ComposeViewModel ──► MailRepository.saveDraft / deleteDraft ──► IMAP
 
 Что выполнено:
 
-- `.\gradlew.bat :app:testDebugUnitTest` — **83 теста**, все прошли;
+- `.\gradlew.bat :app:testDebugUnitTest` — **84 теста**, все прошли;
 - `.\gradlew.bat :app:lintDebug` — успешно (остались только предупреждения о доступных
   обновлениях зависимостей);
 - `.\gradlew.bat :app:assembleDebug` — APK собран;
@@ -673,7 +710,9 @@ ComposeViewModel ──► MailRepository.saveDraft / deleteDraft ──► IMAP
   соединения (`Connection reset`, `BYE problems with connection`, таймаут);
 - `AiClientTest` проверяет запрос к OpenAI-совместимому API через MockWebServer,
   GigaChat OAuth и обновление токена, локальный сервер без ключа, обработку 401,
-  повтор без `response_format` и разбор ошибок;
+  повтор без `response_format`, разбор ошибок и ключ с префиксом `Bearer` без
+  дублирования; `AiPresetsTest` проверяет пресеты GigaChat OAuth и GigaChat AI
+  Studio, их backend, адреса и модель по умолчанию;
 - `AiEndpointPolicyTest` проверяет, что HTTP допустим только для локальных адресов;
 - `NotificationPolicyTest` проверяет, что в обычном режиме уведомления получают все
   новые непрочитанные письма независимо от важности, а в режиме «Только важные» —
@@ -691,7 +730,7 @@ ComposeViewModel ──► MailRepository.saveDraft / deleteDraft ──► IMAP
 ролей папок по реальным special-use атрибутам и создание вложенной группы
 `INBOX/MailMind` на реальных
 Mail.ru, Gmail и Яндекс, реальные уведомления о новых письмах на телефоне после исправления 0.3.1,
-реальная автосортировка на Яндекс Почте, GigaChat с действующим ключом и
+реальная автосортировка на Яндекс Почте, GigaChat OAuth и GigaChat AI Studio с действующими ключами и
 запуск настоящего llama.cpp/Ollama с моделью. Для этого нужны учётные записи, ключ и
 локальный сервер с моделью. Протокольная часть проверена на GreenMail, ИИ-клиент — на
 MockWebServer и тестовом локальном HTTP-сервере. UI-проверка черновиков на эмуляторе
@@ -706,7 +745,9 @@ MockWebServer и тестовом локальном HTTP-сервере. UI-п�
 - **Локальный ИИ — это внешний сервер**, а не встроенный в APK движок: APK не содержит
   llama.cpp и весов моделей. На телефоне сервер нужно запустить отдельно или держать
   на компьютере в локальной сети.
-- Реальный GigaChat с действующим ключом не проверялся.
+- Реальные GigaChat OAuth и GigaChat AI Studio с действующими ключами не проверялись:
+  новые пресеты и заголовок `Authorization` проверены модульными тестами, но не
+  живым запросом к AI Studio.
 - Вложения показываются списком, но не скачиваются.
 - Удаление возможно только при распознанной на сервере папке «Корзина»; иначе приложение
   отменит удаление, чтобы не стереть письмо безвозвратно.

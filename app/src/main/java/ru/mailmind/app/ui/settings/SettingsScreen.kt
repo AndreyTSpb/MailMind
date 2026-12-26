@@ -217,9 +217,15 @@ fun SettingsScreen(
                         onValueChange = viewModel::onModelChange,
                         label = { Text("Модель") },
                         supportingText = {
-                            when (preset.backend) {
-                                AiBackend.GIGACHAT -> Text("Например: GigaChat, GigaChat-Pro, GigaChat-Max.")
-                                AiBackend.LOCAL -> Text("Имя модели на сервере; для llama.cpp подойдёт имя из --alias.")
+                            when {
+                                preset.id == "gigachat-ai-studio" -> Text(
+                                    "Например: GigaChat-4-708B-A41B или GigaChat-4-37B-A4B. " +
+                                        "Точный список доступных моделей — в ответе GET /v1/models.",
+                                )
+                                preset.backend == AiBackend.GIGACHAT ->
+                                    Text("Например: GigaChat, GigaChat-Pro, GigaChat-Max.")
+                                preset.backend == AiBackend.LOCAL ->
+                                    Text("Имя модели на сервере; для llama.cpp подойдёт имя из --alias.")
                                 else -> Text("Имя модели из выбранного сервиса.")
                             }
                         },

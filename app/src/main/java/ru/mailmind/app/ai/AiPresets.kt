@@ -45,14 +45,27 @@ object AiPresets {
         ),
         AiPreset(
             id = "gigachat",
-            title = "GigaChat",
+            title = "GigaChat OAuth",
             backend = AiBackend.GIGACHAT,
             baseUrl = "https://api.giga.chat/v1",
             model = "GigaChat",
             keyUrl = "https://developers.sber.ru/studio/",
-            keyLabel = "Ключ авторизации GigaChat",
-            hint = "Ключ авторизации из проекта GigaChat API. Приложение само получает " +
-                "access token на 30 минут и обновляет его. Корневой сертификат Минцифры встроен.",
+            keyLabel = "Ключ авторизации (Basic)",
+            hint = "Старый GigaChat API: ключ авторизации из проекта GigaChat API. " +
+                "Приложение само получает access token на 30 минут и обновляет его. " +
+                "Это не API-ключ AI Studio — для него выберите пресет «GigaChat AI Studio».",
+        ),
+        AiPreset(
+            id = "gigachat-ai-studio",
+            title = "GigaChat AI Studio",
+            backend = AiBackend.OPENAI_COMPATIBLE,
+            baseUrl = "https://api.aistudio.giga.chat/v1",
+            model = "GigaChat-4-708B-A41B",
+            keyUrl = "https://aistudio.giga.chat/api-keys",
+            keyLabel = "API-ключ AI Studio",
+            hint = "OpenAI-совместимый API AI Studio с обычным API-ключом (Bearer). " +
+                "Имя модели можно посмотреть в GET /v1/models; например GigaChat-4-708B-A41B " +
+                "или GigaChat-4-37B-A4B. Ключ авторизации старого GigaChat OAuth сюда не подойдёт.",
         ),
         AiPreset(
             id = "local",

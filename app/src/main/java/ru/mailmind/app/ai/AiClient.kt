@@ -100,6 +100,10 @@ class AiClient(
             }
             throw AiException("$keyName не указан. Настройте ИИ в разделе «Настройки».")
         }
+        val bearerKey = normalizeBearerKey(config.apiKey)
+        if (config.backend == AiBackend.OPENAI_COMPATIBLE && bearerKey.isEmpty()) {
+            throw AiException("API-ключ не указан. Настройте ИИ в разделе «Настройки».")
+        }
         if (requireHttps) {
             AiEndpointPolicy.validate(config.baseUrl, config.backend)?.let { throw AiException(it) }
         }
@@ -118,8 +122,8 @@ class AiClient(
             val authHeader: String? = when (config.backend) {
                 AiBackend.GIGACHAT ->
                     "Bearer " + gigaAccessToken(config, forceRefresh = forceGigaRefresh)
-                AiBackend.OPENAI_COMPATIBLE -> "Bearer ${config.apiKey.trim()}"
-                AiBackend.LOCAL -> config.apiKey.trim()
+                AiBackend.OPENAI_COMPATIBLE -> "Bearer $bearerKey"
+                AiBackend.LOCAL -> bearerKey
                     .takeIf { it.isNotEmpty() }
                     ?.let { "Bearer $it" }
             }
@@ -265,6 +269,10 @@ class AiClient(
             .replace(Regex("^[Bb]asic\\s+"), "")
             .replace(Regex("\\s+"), "")
 
+    /** Для OpenAI-совместимых серверов убираем возможный префикс Bearer из поля ключа. */
+    private fun normalizeBearerKey(raw: String): String =
+        raw.trim().replace(Regex("^[Bb]earer\\s+"), "").trim()
+
     private fun extractContent(body: String): String {
         val response = try {
             json.decodeFromString(ChatResponse.serializer(), body)
@@ -309,7 +317,8 @@ class AiClient(
         val remote = extractRemoteError(body)
         val prefix = when (code) {
             400 -> "GigaChat не принял параметры авторизации (HTTP 400)"
-            401, 403 -> "GigaChat отклонил ключ авторизации (HTTP $code)"
+            401, 403 -> "GigaChat отклонил ключ авторизации (HTTP $code). " +
+                "Если это API-ключ AI Studio, выберите пресет «GigaChat AI Studio»."
             429 -> "Слишком много запросов авторизации в GigaChat (HTTP 429)"
             in 500..599 -> "GigaChat временно недоступен при авторизации (HTTP $code)"
             else -> "Ошибка авторизации GigaChat (HTTP $code)"

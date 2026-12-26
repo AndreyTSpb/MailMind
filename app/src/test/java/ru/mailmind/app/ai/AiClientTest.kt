@@ -80,6 +80,21 @@ class AiClientTest {
     }
 
     @Test
+    fun acceptsBearerPrefixInApiKeyWithoutDuplicatingIt() = runBlocking {
+        server.enqueue(MockResponse().setResponseCode(200).setBody(successBody))
+        val content = client().complete(
+            config = config().copy(apiKey = "  Bearer test-key  "),
+            systemPrompt = "system",
+            userPrompt = "user",
+            jsonMode = false,
+        )
+        assertEquals("{\"items\":[]}", content)
+        val request = server.takeRequest()
+        assertEquals("/v1/chat/completions", request.path)
+        assertEquals("Bearer test-key", request.getHeader("Authorization"))
+    }
+
+    @Test
     fun retriesWithoutJsonModeWhenProviderRejectsResponseFormat() = runBlocking {
         server.enqueue(
             MockResponse().setResponseCode(400)
