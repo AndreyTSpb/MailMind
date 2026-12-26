@@ -10,6 +10,8 @@ import kotlinx.coroutines.flow.Flow
 
 data class CategoryCount(val category: String, val count: Int)
 
+data class MessageUidRow(val id: Long, val uid: Long)
+
 @Dao
 interface AccountDao {
     @Query("SELECT * FROM accounts ORDER BY createdAt ASC")
@@ -126,6 +128,9 @@ interface MessageDao {
     @Query("SELECT * FROM messages WHERE accountId = :accountId AND folder = :folder AND uid = :uid")
     suspend fun getByKey(accountId: Long, folder: String, uid: Long): MessageEntity?
 
+    @Query("SELECT id, uid FROM messages WHERE accountId = :accountId AND folder = :folder")
+    suspend fun getUidRows(accountId: Long, folder: String): List<MessageUidRow>
+
     @Query("SELECT * FROM messages WHERE accountId = :accountId AND messageId = :messageId LIMIT 1")
     suspend fun getByMessageId(accountId: Long, messageId: String): MessageEntity?
 
@@ -208,6 +213,10 @@ interface MessageDao {
 
     @Query("DELETE FROM messages WHERE id = :id")
     suspend fun deleteById(id: Long)
+
+    /** Удаляет только устаревшую запись, не задевая письмо, которое уже перенесли в другую папку. */
+    @Query("DELETE FROM messages WHERE id = :id AND accountId = :accountId AND folder = :folder")
+    suspend fun deleteStale(id: Long, accountId: Long, folder: String)
 
     @Query("DELETE FROM messages WHERE accountId = :accountId AND folder = :folder")
     suspend fun deleteForFolder(accountId: Long, folder: String)

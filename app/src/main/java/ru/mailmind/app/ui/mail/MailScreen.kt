@@ -609,6 +609,7 @@ private fun SwipeableMessageRow(
         // Удаляем только при полном свайпе влево. Короткий сдвиг возвращает строку.
         positionalThreshold = { totalDistance -> totalDistance * FULL_SWIPE_FRACTION },
     )
+    val deleting = dismissState.currentValue == SwipeToDismissBoxValue.EndToStart
     LaunchedEffect(dismissState.currentValue) {
         if (dismissState.currentValue == SwipeToDismissBoxValue.EndToStart) {
             // Строка остаётся сдвинутой, пока идёт запрос к серверу. При ошибке
@@ -634,16 +635,29 @@ private fun SwipeableMessageRow(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                    Text(
-                        text = if (isTrashFolder) "Удалить навсегда" else "Удалить",
-                        style = MaterialTheme.typography.labelLarge,
-                        color = MaterialTheme.colorScheme.onErrorContainer,
-                    )
-                    Icon(
-                        imageVector = Icons.Filled.Delete,
-                        contentDescription = null,
-                        tint = MaterialTheme.colorScheme.onErrorContainer,
-                    )
+                    if (deleting) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(20.dp),
+                            strokeWidth = 2.dp,
+                            color = MaterialTheme.colorScheme.onErrorContainer,
+                        )
+                        Text(
+                            text = "Удаление…",
+                            style = MaterialTheme.typography.labelLarge,
+                            color = MaterialTheme.colorScheme.onErrorContainer,
+                        )
+                    } else {
+                        Text(
+                            text = if (isTrashFolder) "Удалить навсегда" else "Удалить",
+                            style = MaterialTheme.typography.labelLarge,
+                            color = MaterialTheme.colorScheme.onErrorContainer,
+                        )
+                        Icon(
+                            imageVector = Icons.Filled.Delete,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.onErrorContainer,
+                        )
+                    }
                 }
             }
         },

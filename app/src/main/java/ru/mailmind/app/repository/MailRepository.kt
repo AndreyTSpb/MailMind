@@ -122,6 +122,15 @@ class MailRepository(
                     created += entity.copy(id = id)
                 }
             }
+            // Убираем локальные письма, которых уже нет в папке на сервере:
+            // их могли удалить или переместить в другом клиенте/на другом устройстве.
+            response.presentUids?.let { present ->
+                for (row in messageDao.getUidRows(accountId, folderName)) {
+                    if (row.uid !in present) {
+                        messageDao.deleteStale(row.id, accountId, folderName)
+                    }
+                }
+            }
 
             val now = System.currentTimeMillis()
             val effectiveSince = if (validityChanged) 0L else sinceUid

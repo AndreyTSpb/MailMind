@@ -57,6 +57,8 @@ data class SyncFolderData(
     val maxUid: Long?,
     val uidValidity: Long?,
     val unreadCount: Int,
+    /** Все UID, реально присутствующие в папке на сервере (null — список получить не удалось). */
+    val presentUids: Set<Long>? = null,
 )
 
 data class BatchMoveData(
@@ -178,6 +180,9 @@ class MailService(
                     } else {
                         emptyList()
                     }
+                    // Берём снимок UID после чтения новых писем: иначе письмо,
+                    // пришедшее между снимком и загрузкой, казалось бы исчезнувшим.
+                    val presentUids = uidFolder?.let { loadPresentUids(folder, it) }
                     val maxUid = messages.maxOfOrNull { it.uid }
                     val foldersWithUnread = folders?.map { snapshot ->
                         if (snapshot.name == folderName) snapshot.copy(unreadCount = unread) else snapshot
@@ -188,6 +193,7 @@ class MailService(
                         maxUid = maxUid,
                         uidValidity = validity,
                         unreadCount = unread,
+                        presentUids = presentUids,
                     )
                 } finally {
                     runCatching { folder.close(false) }
@@ -231,6 +237,12 @@ class MailService(
             inbox.open(Folder.READ_ONLY)
             inbox.addMessageCountListener(object : MessageCountAdapter() {
                 override fun messagesAdded(e: MessageCountEvent) {
+                    if (!handle.closed) onEvent()
+                }
+
+                override fun messagesRemoved(e: MessageCountEvent) {
+                    // Письмо удалили или перенесли в другом клиенте — синхронизируем
+                    // папку, чтобы локальный список тоже избавился от устаревшей строки.
                     if (!handle.closed) onEvent()
                 }
             })
@@ -291,6 +303,21 @@ class MailService(
             parseMessage(message, uid, folderName)
         }
     }
+
+    /**
+     * Возвращает полный набор UID папки, чтобы после синхронизации убрать
+     * локальные письма, которые уже удалены или перемещены на сервере.
+     * null означает, что список получить не удалось и чистить локальные данные нельзя.
+     */
+    private fun loadPresentUids(folder: Folder, uidFolder: UIDFolder): Set<Long>? =
+        runCatching {
+            val messages = uidFolder.getMessagesByUID(1L, UIDFolder.LASTUID)
+                ?: return@runCatching null
+            val uids = messages.mapNotNull { message ->
+                runCatching { uidFolder.getUID(message) }.getOrNull()?.takeIf { it > 0 }
+            }.toSet()
+            if (uids.isEmpty() && messages.isNotEmpty()) null else uids
+        }.getOrNull()
 
     private fun parseMessage(message: Message, uid: Long, folderName: String): IncomingMessage {
         if (message is IMAPMessage) {

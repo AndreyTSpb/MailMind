@@ -341,6 +341,10 @@ class MailServiceIntegrationTest {
             includeFolders = true,
         )
         assertEquals(2, before.messages.size)
+        assertEquals(
+            before.messages.map { it.uid }.toSet(),
+            before.presentUids,
+        )
 
         val deleted = service.deleteAllMessages(connection, PASSWORD, "INBOX")
         assertEquals(2, deleted)
@@ -354,6 +358,7 @@ class MailServiceIntegrationTest {
             includeFolders = false,
         )
         assertTrue(after.messages.isEmpty())
+        assertTrue(after.presentUids.orEmpty().isEmpty())
         assertEquals(0, service.deleteAllMessages(connection, PASSWORD, "INBOX"))
     }
 
