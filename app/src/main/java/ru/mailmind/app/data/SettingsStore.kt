@@ -57,6 +57,29 @@ class SettingsStore(context: Context, private val secrets: SecretStore) {
     fun setFolderMapping(accountId: Long, category: MailCategory, target: String) {
         prefs.edit().putString(folderMappingKey(accountId, category), target).apply()
     }
+
+    fun pinnedFolders(accountId: Long): Set<String> =
+        prefs.getStringSet(pinnedFoldersKey(accountId), emptySet())?.toSet().orEmpty()
+
+    fun setPinnedFolder(accountId: Long, folderName: String, pinned: Boolean) {
+        val updated = pinnedFolders(accountId).toMutableSet()
+        if (pinned) updated += folderName else updated -= folderName
+        prefs.edit().putStringSet(pinnedFoldersKey(accountId), updated).apply()
+    }
+
+    /** UID, ниже которого ещё не загружена история папки. */
+    fun olderCursorUid(accountId: Long, folderName: String): Long? =
+        prefs.getLong(olderCursorKey(accountId, folderName), -1L).takeIf { it > 0 }
+
+    fun setOlderCursorUid(accountId: Long, folderName: String, uid: Long?) {
+        val editor = prefs.edit()
+        if (uid == null || uid <= 0) {
+            editor.remove(olderCursorKey(accountId, folderName))
+        } else {
+            editor.putLong(olderCursorKey(accountId, folderName), uid)
+        }
+        editor.apply()
+    }
     fun idleSyncEnabled(): Boolean = prefs.getBoolean(KEY_IDLE_SYNC, true)
     fun setIdleSyncEnabled(value: Boolean) = prefs.edit().putBoolean(KEY_IDLE_SYNC, value).apply()
     fun notificationsEnabled(): Boolean = prefs.getBoolean(KEY_NOTIFICATIONS, true)
@@ -146,6 +169,9 @@ class SettingsStore(context: Context, private val secrets: SecretStore) {
         private fun folderSeparatorKey(accountId: Long) = "folder_separator_$accountId"
         private fun folderMappingKey(accountId: Long, category: MailCategory) =
             "folder_mapping_${accountId}_${category.key}"
+        private fun pinnedFoldersKey(accountId: Long) = "pinned_folders_$accountId"
+        private fun olderCursorKey(accountId: Long, folderName: String) =
+            "older_cursor_${accountId}_$folderName"
         private const val KEY_AI_ENABLED = "ai_enabled"
         private const val KEY_AI_PRESET = "ai_preset"
         private const val KEY_AI_BASE_URL = "ai_base_url"

@@ -1,7 +1,10 @@
 package ru.mailmind.app.mail
 
+import com.sun.mail.iap.ProtocolException
+import com.sun.mail.iap.Response
 import com.sun.mail.imap.IMAPFolder
 import com.sun.mail.imap.IMAPMessage
+import com.sun.mail.imap.protocol.IMAPResponse
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -25,7 +28,12 @@ import javax.mail.event.MessageCountEvent
 import javax.mail.internet.InternetAddress
 import javax.mail.internet.MimeMessage
 import javax.mail.internet.MimeUtility
+import javax.mail.search.BodyTerm
+import javax.mail.search.FromStringTerm
 import javax.mail.search.HeaderTerm
+import javax.mail.search.OrTerm
+import javax.mail.search.SearchTerm
+import javax.mail.search.SubjectTerm
 
 data class FolderSnapshot(
     val name: String,
@@ -62,6 +70,18 @@ data class SyncFolderData(
     val presentUids: Set<Long>? = null,
     /** Разделитель иерархии папок, который сообщил сервер. */
     val folderSeparator: String? = null,
+)
+
+data class OlderMessagesData(
+    val messages: List<IncomingMessage>,
+    /** true, если более старых UID в папке больше не осталось. */
+    val reachedStart: Boolean,
+)
+
+data class ServerSearchData(
+    val messages: List<IncomingMessage>,
+    /** Сколько писем всего нашёл сервер (загружается только последняя страница). */
+    val totalMatches: Int,
 )
 
 data class BatchMoveData(
@@ -286,6 +306,95 @@ class MailService(
         }
     }
 
+    /**
+     * Загружает следующую страницу более старых писем папки: UID меньше
+     * [olderThanUid], от новых к старым. Курсор новых писем не меняется.
+     */
+    suspend fun loadOlderMessages(
+        connection: AccountConnection,
+        password: String,
+        folderName: String,
+        olderThanUid: Long,
+        limit: Int,
+    ): OlderMessagesData = ioOperation {
+        withImap(connection, password) { store ->
+            val folder = store.getFolder(folderName)
+            if (!folder.exists()) throw MailException("Папка «$folderName» не найдена на сервере.")
+            val uidFolder = folder as? UIDFolder
+                ?: throw MailException("Сервер не поддерживает UID-адресацию писем.")
+            if (limit <= 0) return@withImap OlderMessagesData(emptyList(), reachedStart = false)
+            folder.open(Folder.READ_ONLY)
+            try {
+                val present = loadPresentUids(folder, uidFolder)
+                    ?: throw MailException(
+                        "Не удалось получить список писем папки «$folderName». Попробуйте ещё раз.",
+                    )
+                val older = present.asSequence()
+                    .filter { it > 0 && it < olderThanUid }
+                    .sortedDescending()
+                    .toList()
+                if (older.isEmpty()) {
+                    return@withImap OlderMessagesData(emptyList(), reachedStart = true)
+                }
+                val page = older.take(limit)
+                val fetched = uidFolder.getMessagesByUID(page.toLongArray())
+                val byUid = HashMap<Long, Message>()
+                fetched.forEachIndexed { index, message ->
+                    if (message != null) byUid[page[index]] = message
+                }
+                val parsed = page.mapNotNull { uid ->
+                    byUid[uid]?.let { parseMessage(it, uid, folderName) }
+                }
+                OlderMessagesData(parsed, reachedStart = older.size <= page.size)
+            } finally {
+                runCatching { folder.close(false) }
+            }
+        }
+    }
+
+    /**
+     * Ищет на сервере в одной папке по отправителю, получателю, теме или телу.
+     * Возвращает не более [limit] самых новых найденных писем.
+     */
+    suspend fun searchMessages(
+        connection: AccountConnection,
+        password: String,
+        folderName: String,
+        query: String,
+        limit: Int,
+    ): ServerSearchData = ioOperation {
+        val text = query.trim()
+        if (text.isEmpty()) return@ioOperation ServerSearchData(emptyList(), 0)
+        withImap(connection, password) { store ->
+            val folder = store.getFolder(folderName)
+            if (!folder.exists()) throw MailException("Папка «$folderName» не найдена на сервере.")
+            val uidFolder = folder as? UIDFolder
+                ?: throw MailException("Сервер не поддерживает UID-адресацию писем.")
+            folder.open(Folder.READ_ONLY)
+            try {
+                val terms: Array<SearchTerm> = arrayOf(
+                    FromStringTerm(text),
+                    SubjectTerm(text),
+                    BodyTerm(text),
+                )
+                val matches = folder.search(OrTerm(terms)).orEmpty()
+                val page = matches
+                    .sortedByDescending { it.messageNumber }
+                    .take(limit.coerceAtLeast(1))
+                val parsed = page.mapNotNull { message ->
+                    val uid = runCatching { uidFolder.getUID(message) }
+                        .getOrNull()
+                        ?.takeIf { it > 0 }
+                        ?: return@mapNotNull null
+                    parseMessage(message, uid, folderName)
+                }
+                ServerSearchData(parsed, totalMatches = matches.size)
+            } finally {
+                runCatching { folder.close(false) }
+            }
+        }
+    }
+
     private fun fetchMessages(
         folder: Folder,
         uidFolder: UIDFolder,
@@ -320,8 +429,14 @@ class MailService(
      * локальные письма, которые уже удалены или перемещены на сервере.
      * null означает, что список получить не удалось и чистить локальные данные нельзя.
      */
-    private fun loadPresentUids(folder: Folder, uidFolder: UIDFolder): Set<Long>? =
-        runCatching {
+    private fun loadPresentUids(folder: Folder, uidFolder: UIDFolder): Set<Long>? {
+        // UID SEARCH ALL возвращает только числа UID и не создаёт IMAPMessage
+        // для каждого письма, в отличие от UID FETCH 1:* (getMessagesByUID).
+        if (folder is IMAPFolder) {
+            runCatching { loadUidsWithSearch(folder) }.getOrNull()?.let { return it }
+        }
+        // Запасной путь для не-IMAP реализации или если сервер отклонил SEARCH.
+        return runCatching {
             val messages = uidFolder.getMessagesByUID(1L, UIDFolder.LASTUID)
                 ?: return@runCatching null
             val uids = messages.mapNotNull { message ->
@@ -329,6 +444,30 @@ class MailService(
             }.toSet()
             if (uids.isEmpty() && messages.isNotEmpty()) null else uids
         }.getOrNull()
+    }
+
+    private fun loadUidsWithSearch(folder: IMAPFolder): Set<Long>? {
+        val result = folder.doCommand { protocol ->
+            val responses: Array<Response> = protocol.command("UID SEARCH ALL", null)
+            val uids = LinkedHashSet<Long>()
+            for (index in responses.indices) {
+                val response = responses[index]
+                if (response is IMAPResponse && response.keyEquals("SEARCH")) {
+                    while (true) {
+                        val uid = response.readLong()
+                        if (uid < 0) break
+                        if (uid > 0) uids += uid
+                    }
+                }
+            }
+            val last = responses.lastOrNull()
+                ?: throw ProtocolException("UID SEARCH ALL: пустой ответ сервера")
+            protocol.notifyResponseHandlers(responses)
+            protocol.handleResult(last)
+            uids
+        }
+        return (result as? Set<*>)?.filterIsInstance<Long>()?.toSet()
+    }
 
     private fun parseMessage(message: Message, uid: Long, folderName: String): IncomingMessage {
         if (message is IMAPMessage) {

@@ -9,11 +9,14 @@ import ru.mailmind.app.ai.AiException
 import ru.mailmind.app.ai.AiResponseException
 import ru.mailmind.app.ai.LocalClassifier
 import ru.mailmind.app.data.AccountEntity
+import ru.mailmind.app.data.ClassificationCacheDao
+import ru.mailmind.app.data.ClassificationCacheEntity
 import ru.mailmind.app.data.FolderDao
 import ru.mailmind.app.data.MessageDao
 import ru.mailmind.app.data.MessageEntity
 import ru.mailmind.app.data.SettingsStore
 import ru.mailmind.app.mail.MailException
+import ru.mailmind.app.mail.MessageIds
 import ru.mailmind.app.model.AiBackend
 import ru.mailmind.app.model.AutoSortPolicy
 import ru.mailmind.app.model.ClassificationInput
@@ -33,6 +36,7 @@ data class AgentResult(
 
 class AgentRepository(
     private val messageDao: MessageDao,
+    private val classificationCacheDao: ClassificationCacheDao,
     private val folderDao: FolderDao,
     private val accountRepository: AccountRepository,
     private val settings: SettingsStore,
@@ -71,14 +75,24 @@ class AgentRepository(
             unclassified
         }
         if (candidates.isEmpty()) {
+            if (autoSort && config != null) {
+                // Письма с восстановленной по Message-ID разметкой уже не попадают
+                // в candidates, но всё ещё могут лежать во «Входящих».
+                val outcome = autoSortAiClassified(account, AUTO_SORT_SCAN_LIMIT)
+                return@withLock AgentResult(
+                    processed = 0,
+                    moved = outcome.moved,
+                    failed = 0,
+                    error = outcome.error,
+                    usedAi = true,
+                )
+            }
             return@withLock AgentResult(0, 0, 0, null, usedAi = config != null)
         }
 
         var processed = 0
         var moved = 0
         var error: String? = null
-        val results = mutableMapOf<Long, ClassificationResult>()
-        val byId = candidates.associateBy { it.id }
         val batchSize = if (config?.backend == AiBackend.LOCAL) LOCAL_AI_BATCH_SIZE else AI_BATCH_SIZE
         try {
             if (config != null) {
@@ -98,25 +112,20 @@ class AgentRepository(
                         .associateBy { it.id }
                     for (message in chunk) {
                         val result = resultById[message.id] ?: continue
-                        save(message.id, result, SOURCE_AI)
-                        results[message.id] = result
+                        save(message, result, SOURCE_AI)
                         processed += 1
                     }
                 }
             } else {
                 for (message in candidates) {
                     val result = localClassifier.classify(message.toInput(includeBody = true))
-                    save(message.id, result, SOURCE_LOCAL)
-                    results[message.id] = result
+                    save(message, result, SOURCE_LOCAL)
                     processed += 1
                 }
             }
 
-            if (autoSort && config != null && results.isNotEmpty()) {
-                val pairs = results.mapNotNull { (id, result) ->
-                    byId[id]?.let { it to result }
-                }
-                val outcome = autoSortMessages(account, pairs)
+            if (autoSort && config != null) {
+                val outcome = autoSortAiClassified(account, AUTO_SORT_SCAN_LIMIT)
                 moved = outcome.moved
                 if (outcome.error != null) error = joinErrors(error, outcome.error)
             }
@@ -150,10 +159,22 @@ class AgentRepository(
     ): AgentResult = mutex.withLock {
         val account = accountRepository.getAccount(accountId)
             ?: return@withLock AgentResult(0, 0, 0, "Почтовый ящик не найден.")
-        val messages = messageDao.getAiClassifiedForSort(accountId, MailRepository.INBOX, limit)
-        if (messages.isEmpty()) {
-            return@withLock AgentResult(0, 0, 0, null, usedAi = true)
-        }
+        val outcome = autoSortAiClassified(account, limit)
+        AgentResult(
+            processed = 0,
+            moved = outcome.moved,
+            failed = 0,
+            error = outcome.error,
+            usedAi = true,
+        )
+    }
+
+    private suspend fun autoSortAiClassified(
+        account: AccountEntity,
+        limit: Int,
+    ): SortOutcome {
+        val messages = messageDao.getAiClassifiedForSort(account.id, MailRepository.INBOX, limit)
+        if (messages.isEmpty()) return SortOutcome(0, null)
         val pairs = messages.mapNotNull { message ->
             val category = message.categoryEnum ?: return@mapNotNull null
             val result = ClassificationResult(
@@ -167,14 +188,7 @@ class AgentRepository(
             )
             message to result
         }
-        val outcome = autoSortMessages(account, pairs)
-        AgentResult(
-            processed = 0,
-            moved = outcome.moved,
-            failed = 0,
-            error = outcome.error,
-            usedAi = true,
-        )
+        return autoSortMessages(account, pairs)
     }
 
     private suspend fun autoSortMessages(
@@ -288,17 +302,37 @@ class AgentRepository(
         else -> "$first; $second"
     }
 
-    private suspend fun save(id: Long, result: ClassificationResult, source: String) {
+    private suspend fun save(message: MessageEntity, result: ClassificationResult, source: String) {
+        val importance = result.importance.coerceIn(0, 100)
+        val summary = result.summary.take(160).ifBlank { "Письмо без темы" }
+        val reason = result.reason.take(160)
+        val confidence = result.confidence.coerceIn(0.0, 1.0)
+        val classifiedAt = System.currentTimeMillis()
         messageDao.updateClassification(
-            id = id,
+            id = message.id,
             category = result.category.key,
-            importance = result.importance.coerceIn(0, 100),
+            importance = importance,
             needsReply = result.needsReply,
-            summary = result.summary.take(160).ifBlank { "Письмо без темы" },
-            reason = result.reason.take(160),
-            confidence = result.confidence.coerceIn(0.0, 1.0),
-            classifiedAt = System.currentTimeMillis(),
+            summary = summary,
+            reason = reason,
+            confidence = confidence,
+            classifiedAt = classifiedAt,
             source = source,
+        )
+        val stableId = MessageIds.stable(message.messageId) ?: return
+        classificationCacheDao.upsert(
+            ClassificationCacheEntity(
+                accountId = message.accountId,
+                messageId = stableId,
+                category = result.category.key,
+                importance = importance,
+                needsReply = result.needsReply,
+                summary = summary,
+                reason = reason,
+                confidence = confidence,
+                classifiedAt = classifiedAt,
+                classificationSource = source,
+            ),
         )
     }
 

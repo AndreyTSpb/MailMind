@@ -408,6 +408,99 @@ class MailServiceIntegrationTest {
         assertEquals("CUSTOM", roles[second.children["PROMO"]])
     }
 
+    @Test
+    fun loadsOlderMessagesInPagesWithoutChangingNewerUids() = runBlocking {
+        for (index in 1..5) {
+            service.sendMessage(
+                connection = connection,
+                password = PASSWORD,
+                to = USER,
+                subject = "Сообщение $index",
+                body = "Текст сообщения $index",
+                inReplyTo = null,
+            )
+        }
+        val initial = service.syncFolder(
+            connection = connection,
+            password = PASSWORD,
+            folderName = "INBOX",
+            sinceUid = 0,
+            knownUidValidity = null,
+            limit = 2,
+            includeFolders = true,
+        )
+        assertEquals(2, initial.messages.size)
+        assertEquals(listOf("Сообщение 4", "Сообщение 5"), initial.messages.map { it.subject })
+        assertEquals(5L, initial.maxUid)
+
+        val firstPage = service.loadOlderMessages(
+            connection = connection,
+            password = PASSWORD,
+            folderName = "INBOX",
+            olderThanUid = initial.messages.minOf { it.uid },
+            limit = 2,
+        )
+        assertEquals(listOf("Сообщение 3", "Сообщение 2"), firstPage.messages.map { it.subject })
+        assertFalse(firstPage.reachedStart)
+
+        val secondPage = service.loadOlderMessages(
+            connection = connection,
+            password = PASSWORD,
+            folderName = "INBOX",
+            olderThanUid = firstPage.messages.minOf { it.uid },
+            limit = 2,
+        )
+        assertEquals(listOf("Сообщение 1"), secondPage.messages.map { it.subject })
+        assertTrue(secondPage.reachedStart)
+
+        val noMore = service.loadOlderMessages(
+            connection = connection,
+            password = PASSWORD,
+            folderName = "INBOX",
+            olderThanUid = secondPage.messages.minOf { it.uid },
+            limit = 2,
+        )
+        assertTrue(noMore.messages.isEmpty())
+        assertTrue(noMore.reachedStart)
+    }
+
+    @Test
+    fun searchesMessagesOnServerBySubjectAndSender() = runBlocking {
+        service.sendMessage(connection, PASSWORD, USER, "Quarterly report", "Numbers inside", null)
+        service.sendMessage(connection, PASSWORD, USER, "Lunch plans", "Meet at noon", null)
+        service.sendMessage(connection, PASSWORD, USER, "Project report", "More numbers", null)
+
+        val report = service.searchMessages(
+            connection = connection,
+            password = PASSWORD,
+            folderName = "INBOX",
+            query = "report",
+            limit = 40,
+        )
+        assertEquals(2, report.totalMatches)
+        assertEquals(setOf("Quarterly report", "Project report"), report.messages.map { it.subject }.toSet())
+
+        val sender = service.searchMessages(
+            connection = connection,
+            password = PASSWORD,
+            folderName = "INBOX",
+            query = USER,
+            limit = 1,
+        )
+        assertEquals(3, sender.totalMatches)
+        assertEquals(1, sender.messages.size)
+
+        val none = service.searchMessages(
+            connection = connection,
+            password = PASSWORD,
+            folderName = "INBOX",
+            query = "definitely-no-such-word",
+            limit = 40,
+        )
+        assertEquals(0, none.totalMatches)
+        assertTrue(none.messages.isEmpty())
+    }
+
     companion object {
         private const val USER = "user@example.com"
         private const val PASSWORD = "app-password"

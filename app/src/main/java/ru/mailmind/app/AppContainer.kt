@@ -27,6 +27,7 @@ class AppContainer(context: Context) {
     val mailRepository: MailRepository = MailRepository(
         folderDao = database.folderDao(),
         messageDao = database.messageDao(),
+        classificationCacheDao = database.classificationCacheDao(),
         accountRepository = accountRepository,
         settings = settingsStore,
         mailService = mailService,
@@ -37,6 +38,7 @@ class AppContainer(context: Context) {
     val localClassifier: LocalClassifier = LocalClassifier()
     val agentRepository: AgentRepository = AgentRepository(
         messageDao = database.messageDao(),
+        classificationCacheDao = database.classificationCacheDao(),
         folderDao = database.folderDao(),
         accountRepository = accountRepository,
         settings = settingsStore,

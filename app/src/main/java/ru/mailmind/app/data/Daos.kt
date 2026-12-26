@@ -131,8 +131,19 @@ interface MessageDao {
     @Query("SELECT id, uid FROM messages WHERE accountId = :accountId AND folder = :folder")
     suspend fun getUidRows(accountId: Long, folder: String): List<MessageUidRow>
 
+    @Query("SELECT MIN(uid) FROM messages WHERE accountId = :accountId AND folder = :folder")
+    suspend fun getMinUid(accountId: Long, folder: String): Long?
+
     @Query("SELECT * FROM messages WHERE accountId = :accountId AND messageId = :messageId LIMIT 1")
     suspend fun getByMessageId(accountId: Long, messageId: String): MessageEntity?
+
+    @Query(
+        "SELECT * FROM messages WHERE accountId = :accountId AND messageId = :messageId " +
+            "AND category IS NOT NULL AND classificationSource IS NOT NULL " +
+            "ORDER BY CASE classificationSource WHEN 'AI' THEN 0 ELSE 1 END, " +
+            "COALESCE(classifiedAt, 0) DESC LIMIT 1",
+    )
+    suspend fun getClassifiedByMessageId(accountId: Long, messageId: String): MessageEntity?
 
     @Query(
         "SELECT * FROM messages WHERE accountId = :accountId AND folder = :folder " +
@@ -220,4 +231,16 @@ interface MessageDao {
 
     @Query("DELETE FROM messages WHERE accountId = :accountId AND folder = :folder")
     suspend fun deleteForFolder(accountId: Long, folder: String)
+}
+
+@Dao
+interface ClassificationCacheDao {
+    @Query(
+        "SELECT * FROM classification_cache WHERE accountId = :accountId " +
+            "AND messageId = :messageId LIMIT 1",
+    )
+    suspend fun get(accountId: Long, messageId: String): ClassificationCacheEntity?
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsert(entry: ClassificationCacheEntity)
 }

@@ -81,8 +81,14 @@ class MailViewModel(private val container: AppContainer) : ViewModel() {
     val searchActive = MutableStateFlow(false)
     val syncing = MutableStateFlow(false)
     val clearingFolder = MutableStateFlow<String?>(null)
+    val loadingOlder = MutableStateFlow(false)
+    val searchingServer = MutableStateFlow(false)
+    private val _olderExhausted = MutableStateFlow<Set<String>>(emptySet())
+    val olderExhausted: StateFlow<Set<String>> = _olderExhausted
     private val _folderSeparator = MutableStateFlow<String?>(null)
     val folderSeparator: StateFlow<String?> = _folderSeparator
+    private val _pinnedFolders = MutableStateFlow<Set<String>>(emptySet())
+    val pinnedFolders: StateFlow<Set<String>> = _pinnedFolders
 
     private val _events = MutableSharedFlow<String>(extraBufferCapacity = 2)
     val events: SharedFlow<String> = _events
@@ -97,6 +103,7 @@ class MailViewModel(private val container: AppContainer) : ViewModel() {
                 .distinctUntilChanged()
                 .collect { id ->
                     _folderSeparator.value = id?.let { settings.folderSeparator(it) }
+                    _pinnedFolders.value = id?.let { settings.pinnedFolders(it) }.orEmpty()
                 }
         }
     }
@@ -197,12 +204,82 @@ class MailViewModel(private val container: AppContainer) : ViewModel() {
     fun refresh() {
         val account = activeAccount.value ?: return
         val folder = selectedFolder.value
+        _olderExhausted.value = _olderExhausted.value - olderKey(account.id, folder)
         startSync(
             accountId = account.id,
             folderName = folder,
             includeFolders = true,
             notifyNew = folder == MailRepository.INBOX,
         )
+    }
+
+    private fun olderKey(accountId: Long, folder: String): String = "$accountId:$folder"
+
+    /** Догружает следующую страницу более старых писем выбранной папки. */
+    fun loadOlder() {
+        val account = activeAccount.value ?: return
+        val folder = selectedFolder.value
+        val key = olderKey(account.id, folder)
+        if (loadingOlder.value || key in _olderExhausted.value) return
+        loadingOlder.value = true
+        viewModelScope.launch {
+            try {
+                val result = mailRepository.loadOlderMessages(account.id, folder)
+                result.onSuccess { outcome ->
+                    if (outcome.reachedStart || outcome.loaded == 0) {
+                        _olderExhausted.value = _olderExhausted.value + key
+                    }
+                    if (outcome.loaded > 0) {
+                        _events.tryEmit("Загружено старых писем: ${outcome.loaded}.")
+                    } else {
+                        _events.tryEmit("Более старых писем нет.")
+                    }
+                }.onFailure { error ->
+                    _events.tryEmit(error.message ?: "Не удалось загрузить старые письма.")
+                }
+            } finally {
+                loadingOlder.value = false
+            }
+        }
+    }
+
+    /** Ищет на сервере в выбранной папке и добавляет найденное в локальный список. */
+    fun searchOnServer() {
+        val account = activeAccount.value ?: return
+        val folder = selectedFolder.value
+        val query = searchQuery.value.trim()
+        if (query.isEmpty()) {
+            _events.tryEmit("Введите запрос для поиска.")
+            return
+        }
+        if (searchingServer.value) return
+        searchingServer.value = true
+        viewModelScope.launch {
+            try {
+                val result = mailRepository.searchOnServer(account.id, folder, query)
+                result.onSuccess { outcome ->
+                    val message = when {
+                        outcome.totalMatches == 0 -> "На сервере ничего не найдено."
+                        outcome.totalMatches > MailRepository.SEARCH_PAGE_SIZE ->
+                            "Найдено писем: ${outcome.totalMatches}. Загружены последние " +
+                                "${MailRepository.SEARCH_PAGE_SIZE}."
+                        else -> "Найдено писем: ${outcome.totalMatches}."
+                    }
+                    _events.tryEmit(message)
+                }.onFailure { error ->
+                    _events.tryEmit(error.message ?: "Не удалось выполнить поиск на сервере.")
+                }
+            } finally {
+                searchingServer.value = false
+            }
+        }
+    }
+
+    fun togglePinnedFolder(folderName: String) {
+        val accountId = activeAccount.value?.id ?: return
+        val pinned = folderName !in _pinnedFolders.value
+        settings.setPinnedFolder(accountId, folderName, pinned)
+        _pinnedFolders.value = settings.pinnedFolders(accountId)
     }
 
     /**
@@ -347,6 +424,7 @@ class MailViewModel(private val container: AppContainer) : ViewModel() {
         selectedCategory.value = null
         searchActive.value = false
         searchQuery.value = ""
+        _olderExhausted.value = emptySet()
     }
 
     private fun startSync(

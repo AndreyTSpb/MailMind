@@ -7,6 +7,8 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import ru.mailmind.app.data.AccountEntity
 import ru.mailmind.app.data.CategoryCount
+import ru.mailmind.app.data.ClassificationCacheDao
+import ru.mailmind.app.data.ClassificationCacheEntity
 import ru.mailmind.app.data.FolderDao
 import ru.mailmind.app.data.FolderEntity
 import ru.mailmind.app.data.MessageDao
@@ -18,6 +20,7 @@ import ru.mailmind.app.mail.IncomingMessage
 import ru.mailmind.app.mail.MailErrors
 import ru.mailmind.app.mail.MailException
 import ru.mailmind.app.mail.MailService
+import ru.mailmind.app.mail.MessageIds
 import ru.mailmind.app.mail.TextProcessing
 import ru.mailmind.app.model.FolderRole
 import javax.mail.Flags
@@ -34,6 +37,16 @@ data class BatchMoveOutcome(
     val missing: Int,
 )
 
+data class OlderLoadOutcome(
+    val loaded: Int,
+    val reachedStart: Boolean,
+)
+
+data class ServerSearchOutcome(
+    val totalMatches: Int,
+    val loaded: Int,
+)
+
 data class DraftSaveResult(
     val id: Long,
     val uid: Long,
@@ -43,6 +56,7 @@ data class DraftSaveResult(
 class MailRepository(
     private val folderDao: FolderDao,
     private val messageDao: MessageDao,
+    private val classificationCacheDao: ClassificationCacheDao,
     private val accountRepository: AccountRepository,
     private val settings: SettingsStore,
     private val mailService: MailService,
@@ -92,6 +106,9 @@ class MailRepository(
             ?: throw MailException("Пароль от ящика не найден в защищённом хранилище. Добавьте ящик заново.")
         try {
             val existingFolder = folderDao.getFolder(accountId, folderName)
+            if (existingFolder == null) {
+                settings.setOlderCursorUid(accountId, folderName, null)
+            }
             val sinceUid = existingFolder?.lastSeenUid ?: 0L
             val knownValidity = existingFolder?.lastUidValidity
             val response = mailService.syncFolder(
@@ -108,23 +125,13 @@ class MailRepository(
                 knownValidity != response.uidValidity
             if (validityChanged) {
                 messageDao.deleteForFolder(accountId, folderName)
+                settings.setOlderCursorUid(accountId, folderName, null)
             }
             if (response.folders != null) {
                 persistFolders(accountId, response.folders)
             }
 
-            val created = mutableListOf<MessageEntity>()
-            for (incoming in response.messages) {
-                val existing = messageDao.getByKey(accountId, folderName, incoming.uid)
-                if (existing != null) {
-                    val updated = existing.mergeServerData(incoming)
-                    if (updated != existing) messageDao.update(updated)
-                } else {
-                    val entity = incoming.toEntity(accountId, folderName)
-                    val id = messageDao.insert(entity)
-                    created += entity.copy(id = id)
-                }
-            }
+            val created = persistIncomingMessages(accountId, folderName, response.messages)
             // Убираем локальные письма, которых уже нет в папке на сервере:
             // их могли удалить или переместить в другом клиенте/на другом устройстве.
             response.presentUids?.let { present ->
@@ -132,6 +139,12 @@ class MailRepository(
                     if (row.uid !in present) {
                         messageDao.deleteStale(row.id, accountId, folderName)
                     }
+                }
+            }
+            if (settings.olderCursorUid(accountId, folderName) == null) {
+                val localMinUid = messageDao.getMinUid(accountId, folderName)
+                if (localMinUid != null) {
+                    settings.setOlderCursorUid(accountId, folderName, localMinUid)
                 }
             }
 
@@ -188,6 +201,62 @@ class MailRepository(
             }
             if (e is MailException) throw e
             throw MailException(friendly, e)
+        }
+    }
+
+    /**
+     * Догрузка страницы более старых писем. Не меняет lastSeenUid и не удаляет
+     * локальные записи; новые письма/уведомления при этом не создаются.
+     */
+    suspend fun loadOlderMessages(
+        accountId: Long,
+        folderName: String,
+        limit: Int = OLDER_PAGE_SIZE,
+    ): Result<OlderLoadOutcome> = syncMutex.withLock {
+        val oldestUid = settings.olderCursorUid(accountId, folderName)
+            ?: messageDao.getMinUid(accountId, folderName)
+            ?: return@withLock Result.success(OlderLoadOutcome(0, reachedStart = true))
+        mailResult(accountId) { account, password ->
+            val data = mailService.loadOlderMessages(
+                connection = account.toConnection(),
+                password = password,
+                folderName = folderName,
+                olderThanUid = oldestUid,
+                limit = limit,
+            )
+            val loaded = persistIncomingMessages(accountId, folderName, data.messages).size
+            if (data.messages.isNotEmpty()) {
+                settings.setOlderCursorUid(accountId, folderName, data.messages.minOf { it.uid })
+            }
+            OlderLoadOutcome(loaded = loaded, reachedStart = data.reachedStart)
+        }
+    }
+
+    /**
+     * Ищет письма на сервере в указанной папке и сохраняет найденные локально.
+     * Курсор синхронизации и счётчики непрочитанных не меняются.
+     */
+    suspend fun searchOnServer(
+        accountId: Long,
+        folderName: String,
+        query: String,
+        limit: Int = SEARCH_PAGE_SIZE,
+    ): Result<ServerSearchOutcome> = syncMutex.withLock {
+        mailResult(accountId) { account, password ->
+            if (settings.olderCursorUid(accountId, folderName) == null) {
+                messageDao.getMinUid(accountId, folderName)?.let {
+                    settings.setOlderCursorUid(accountId, folderName, it)
+                }
+            }
+            val data = mailService.searchMessages(
+                connection = account.toConnection(),
+                password = password,
+                folderName = folderName,
+                query = query,
+                limit = limit,
+            )
+            val loaded = persistIncomingMessages(accountId, folderName, data.messages).size
+            ServerSearchOutcome(totalMatches = data.totalMatches, loaded = loaded)
         }
     }
 
@@ -586,6 +655,7 @@ class MailRepository(
                     folderName = folder.name,
                 )
                 messageDao.deleteForFolder(accountId, folder.name)
+                settings.setOlderCursorUid(accountId, folder.name, null)
                 folderDao.updateCursor(
                     accountId = accountId,
                     name = folder.name,
@@ -617,6 +687,30 @@ class MailRepository(
         }
     }
 
+    /**
+     * Вставляет новые письма и обновляет серверные поля уже известных.
+     * Возвращает список только что созданных записей.
+     */
+    private suspend fun persistIncomingMessages(
+        accountId: Long,
+        folderName: String,
+        incomingMessages: List<IncomingMessage>,
+    ): List<MessageEntity> {
+        val created = mutableListOf<MessageEntity>()
+        for (incoming in incomingMessages) {
+            val existing = messageDao.getByKey(accountId, folderName, incoming.uid)
+            if (existing != null) {
+                val updated = existing.mergeServerData(incoming)
+                if (updated != existing) messageDao.update(updated)
+            } else {
+                val entity = applyCachedClassification(incoming.toEntity(accountId, folderName))
+                val id = messageDao.insert(entity)
+                created += entity.copy(id = id)
+            }
+        }
+        return created
+    }
+
     private fun IncomingMessage.toEntity(accountId: Long, folder: String): MessageEntity = MessageEntity(
         accountId = accountId,
         folder = folder,
@@ -644,6 +738,59 @@ class MailRepository(
         hasAttachments = hasAttachments,
         attachments = attachments,
     )
+
+    /**
+     * Если это письмо уже размечалось в этом ящике (например, его перенесли
+     * в другую папку и обратно), возвращает разметку по стабильному Message-ID.
+     */
+    private suspend fun applyCachedClassification(base: MessageEntity): MessageEntity {
+        val stableId = MessageIds.stable(base.messageId) ?: return base
+        val cached = classificationCacheDao.get(base.accountId, stableId)
+        if (cached != null) {
+            return base.copy(
+                category = cached.category,
+                importance = cached.importance,
+                needsReply = cached.needsReply,
+                summary = cached.summary,
+                reason = cached.reason,
+                confidence = cached.confidence,
+                classifiedAt = cached.classifiedAt,
+                classificationSource = cached.classificationSource,
+            )
+        }
+        // Запасной путь для строк, которых почему-то нет в кэше.
+        val previous = messageDao.getClassifiedByMessageId(base.accountId, stableId) ?: return base
+        val category = previous.category ?: return base
+        val source = previous.classificationSource ?: return base
+        val summary = previous.summary.orEmpty()
+        val reason = previous.reason.orEmpty()
+        val confidence = previous.confidence ?: 0.0
+        val classifiedAt = previous.classifiedAt ?: 0L
+        classificationCacheDao.upsert(
+            ClassificationCacheEntity(
+                accountId = base.accountId,
+                messageId = stableId,
+                category = category,
+                importance = previous.importance,
+                needsReply = previous.needsReply,
+                summary = summary,
+                reason = reason,
+                confidence = confidence,
+                classifiedAt = classifiedAt,
+                classificationSource = source,
+            ),
+        )
+        return base.copy(
+            category = category,
+            importance = previous.importance,
+            needsReply = previous.needsReply,
+            summary = summary,
+            reason = reason,
+            confidence = confidence,
+            classifiedAt = classifiedAt,
+            classificationSource = source,
+        )
+    }
 
     /** Обновляет серверные поля, сохраняя результат ИИ-классификации. */
     private fun MessageEntity.mergeServerData(incoming: IncomingMessage): MessageEntity = copy(
@@ -674,6 +821,8 @@ class MailRepository(
     companion object {
         const val INBOX = "INBOX"
         const val SYNC_LIMIT = 40
+        const val OLDER_PAGE_SIZE = 40
+        const val SEARCH_PAGE_SIZE = 40
         private const val RETRY_DELAY_MS = 1_500L
     }
 }

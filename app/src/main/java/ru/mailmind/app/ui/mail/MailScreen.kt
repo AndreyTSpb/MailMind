@@ -31,6 +31,8 @@ import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.Email
 import androidx.compose.material.icons.filled.List
+import androidx.compose.material.icons.filled.KeyboardArrowDown
+import androidx.compose.material.icons.filled.KeyboardArrowRight
 import androidx.compose.material.icons.filled.Menu
 import androidx.compose.material.icons.filled.Person
 import androidx.compose.material.icons.filled.Refresh
@@ -52,6 +54,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalDrawerSheet
 import androidx.compose.material3.ModalNavigationDrawer
 import androidx.compose.material3.NavigationDrawerItem
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
@@ -81,6 +84,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.changedToUpIgnoreConsumed
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.semantics.onClick
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
@@ -104,6 +108,7 @@ import ru.mailmind.app.ui.folderDisplayName
 import ru.mailmind.app.ui.formatMailDate
 import ru.mailmind.app.ui.importanceLabel
 import ru.mailmind.app.ui.messageSenderLabel
+import ru.mailmind.app.ui.visibleFolderRows
 
 @Composable
 fun MailScreen(
@@ -127,6 +132,10 @@ fun MailScreen(
     val syncing by viewModel.syncing.collectAsStateWithLifecycle()
     val clearingFolder by viewModel.clearingFolder.collectAsStateWithLifecycle()
     val folderSeparator by viewModel.folderSeparator.collectAsStateWithLifecycle()
+    val pinnedFolders by viewModel.pinnedFolders.collectAsStateWithLifecycle()
+    val loadingOlder by viewModel.loadingOlder.collectAsStateWithLifecycle()
+    val searchingServer by viewModel.searchingServer.collectAsStateWithLifecycle()
+    val olderExhausted by viewModel.olderExhausted.collectAsStateWithLifecycle()
 
     val drawerState = rememberDrawerState(DrawerValue.Closed)
     val scope = rememberCoroutineScope()
@@ -157,6 +166,9 @@ fun MailScreen(
     val folderRows = remember(folders, folderSeparator) {
         buildFolderTreeRows(folders, folderSeparator?.firstOrNull())
     }
+    val olderKey = account?.id?.let { "$it:$selectedFolder" }
+    val canLoadOlder = !isDraftFolder && messages.isNotEmpty() &&
+        olderKey != null && olderKey !in olderExhausted
     val title = folderRows.firstOrNull { it.folder.name == selectedFolder }?.label
         ?: selectedFolderEntity?.let { folderDisplayName(it) }
         ?: if (selectedFolder == MailRepository.INBOX) {
@@ -172,7 +184,9 @@ fun MailScreen(
                 accounts = accounts,
                 activeAccount = account,
                 folderRows = folderRows,
+                pinnedFolders = pinnedFolders,
                 selectedFolder = selectedFolder,
+                onTogglePinned = viewModel::togglePinnedFolder,
                 onAccountSelected = {
                     viewModel.onAccountSelected(it)
                     scope.launch { drawerState.close() }
@@ -277,6 +291,37 @@ fun MailScreen(
                             .fillMaxWidth()
                             .padding(horizontal = 16.dp, vertical = 6.dp),
                     )
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 12.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        TextButton(
+                            onClick = viewModel::searchOnServer,
+                            enabled = !searchingServer && searchQuery.isNotBlank(),
+                        ) {
+                            if (searchingServer) {
+                                CircularProgressIndicator(
+                                    modifier = Modifier.size(16.dp),
+                                    strokeWidth = 2.dp,
+                                )
+                            } else {
+                                Icon(
+                                    imageVector = Icons.Filled.Search,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(18.dp),
+                                )
+                            }
+                            Text(
+                                if (searchingServer) {
+                                    " Ищем на сервере…"
+                                } else {
+                                    " Искать в этой папке на сервере"
+                                },
+                            )
+                        }
+                    }
                 }
                 CategoryChips(
                     selected = selectedCategory,
@@ -368,6 +413,37 @@ fun MailScreen(
                             )
                             HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
                         }
+                        if (canLoadOlder) {
+                            item(key = "load-older") {
+                                Box(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(vertical = 14.dp),
+                                    contentAlignment = Alignment.Center,
+                                ) {
+                                    if (loadingOlder) {
+                                        Row(
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                        ) {
+                                            CircularProgressIndicator(
+                                                modifier = Modifier.size(18.dp),
+                                                strokeWidth = 2.dp,
+                                            )
+                                            Text(
+                                                text = "Загружаем старые письма…",
+                                                style = MaterialTheme.typography.bodySmall,
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            )
+                                        }
+                                    } else {
+                                        OutlinedButton(onClick = viewModel::loadOlder) {
+                                            Text("Загрузить ещё")
+                                        }
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -442,11 +518,33 @@ private fun DrawerContent(
     accounts: List<AccountEntity>,
     activeAccount: AccountEntity?,
     folderRows: List<FolderTreeRow>,
+    pinnedFolders: Set<String>,
     selectedFolder: String,
     onAccountSelected: (Long) -> Unit,
     onFolderSelected: (String) -> Unit,
+    onTogglePinned: (String) -> Unit,
     onAddAccount: () -> Unit,
 ) {
+    val focusManager = LocalFocusManager.current
+    var folderQuery by remember(activeAccount?.id) { mutableStateOf("") }
+    var collapsedFolders by remember(activeAccount?.id) { mutableStateOf(emptySet<String>()) }
+    val searchText = folderQuery.trim()
+    val visibleRows = if (searchText.isEmpty()) {
+        visibleFolderRows(folderRows, collapsedFolders)
+    } else {
+        folderRows
+            .filter { row ->
+                row.pathLabel.contains(searchText, ignoreCase = true) ||
+                    row.folder.name.contains(searchText, ignoreCase = true)
+            }
+            .map { row -> row.copy(depth = 0, label = row.pathLabel, hasChildren = false) }
+    }
+    val pinnedRows = if (searchText.isEmpty()) {
+        folderRows.filter { it.folder.name in pinnedFolders }
+    } else {
+        emptyList()
+    }
+
     ModalDrawerSheet(modifier = Modifier.width(320.dp)) {
         LazyColumn(
             modifier = Modifier.fillMaxSize().padding(horizontal = 12.dp),
@@ -478,7 +576,10 @@ private fun DrawerContent(
             items(accounts, key = { it.id }) { account ->
                 NavigationDrawerItem(
                     selected = account.id == activeAccount?.id,
-                    onClick = { onAccountSelected(account.id) },
+                    onClick = {
+                        focusManager.clearFocus()
+                        onAccountSelected(account.id)
+                    },
                     icon = { Icon(Icons.Filled.Person, contentDescription = null) },
                     label = {
                         Column {
@@ -507,6 +608,32 @@ private fun DrawerContent(
                     modifier = Modifier.padding(vertical = 2.dp),
                 )
             }
+            if (pinnedRows.isNotEmpty()) {
+                item(key = "pinned-header") {
+                    Text(
+                        text = "Избранное",
+                        style = MaterialTheme.typography.labelLarge,
+                        color = MaterialTheme.colorScheme.primary,
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                    )
+                }
+                items(pinnedRows, key = { "pinned-${it.folder.name}" }) { row ->
+                    FolderDrawerItem(
+                        row = row,
+                        selected = row.folder.name == selectedFolder,
+                        expanded = true,
+                        pinned = true,
+                        showDepth = false,
+                        onClick = {
+                            focusManager.clearFocus()
+                            folderQuery = ""
+                            onFolderSelected(row.folder.name)
+                        },
+                        onToggleExpanded = {},
+                        onTogglePinned = { onTogglePinned(row.folder.name) },
+                    )
+                }
+            }
             item {
                 Text(
                     text = "Папки",
@@ -515,40 +642,138 @@ private fun DrawerContent(
                     modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
                 )
             }
-            items(folderRows, key = { it.folder.name }) { row ->
-                val folder = row.folder
-                Box(
-                    modifier = Modifier.padding(start = (row.depth * 14).dp),
-                ) {
-                    NavigationDrawerItem(
-                        selected = folder.name == selectedFolder,
-                        onClick = { onFolderSelected(folder.name) },
-                        icon = { Icon(folderIcon(folder), contentDescription = null) },
-                        label = {
-                            Row(verticalAlignment = Alignment.CenterVertically) {
-                                Text(
-                                    text = row.label,
-                                    modifier = Modifier.weight(1f),
-                                    style = MaterialTheme.typography.bodyMedium,
-                                    fontWeight = if (row.hasChildren) FontWeight.SemiBold else FontWeight.Normal,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
-                                if (folder.unreadCount > 0) {
-                                    Text(
-                                        text = folder.unreadCount.toString(),
-                                        style = MaterialTheme.typography.labelSmall,
-                                        color = MaterialTheme.colorScheme.primary,
-                                        fontWeight = FontWeight.SemiBold,
-                                    )
-                                }
+            item(key = "folder-search") {
+                OutlinedTextField(
+                    value = folderQuery,
+                    onValueChange = { folderQuery = it },
+                    modifier = Modifier.fillMaxWidth().padding(horizontal = 4.dp, vertical = 4.dp),
+                    placeholder = { Text("Поиск по папкам", style = MaterialTheme.typography.bodySmall) },
+                    leadingIcon = { Icon(Icons.Filled.Search, contentDescription = null) },
+                    trailingIcon = {
+                        if (folderQuery.isNotEmpty()) {
+                            IconButton(onClick = { folderQuery = "" }) {
+                                Icon(Icons.Filled.Close, contentDescription = "Очистить поиск")
                             }
-                        },
-                        modifier = Modifier.padding(vertical = 1.dp),
+                        }
+                    },
+                    singleLine = true,
+                    textStyle = MaterialTheme.typography.bodySmall,
+                )
+            }
+            if (visibleRows.isEmpty() && searchText.isNotEmpty()) {
+                item(key = "folder-search-empty") {
+                    Text(
+                        text = "Папки не найдены",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 12.dp),
                     )
                 }
             }
+            items(visibleRows, key = { "folder-${it.folder.name}" }) { row ->
+                val expanded = row.folder.name !in collapsedFolders
+                FolderDrawerItem(
+                    row = row,
+                    selected = row.folder.name == selectedFolder,
+                    expanded = expanded,
+                    pinned = row.folder.name in pinnedFolders,
+                    showDepth = true,
+                    onClick = {
+                        focusManager.clearFocus()
+                        folderQuery = ""
+                        onFolderSelected(row.folder.name)
+                    },
+                    onToggleExpanded = {
+                        collapsedFolders = if (row.folder.name in collapsedFolders) {
+                            collapsedFolders - row.folder.name
+                        } else {
+                            collapsedFolders + row.folder.name
+                        }
+                    },
+                    onTogglePinned = { onTogglePinned(row.folder.name) },
+                )
+            }
         }
+    }
+}
+
+@Composable
+private fun FolderDrawerItem(
+    row: FolderTreeRow,
+    selected: Boolean,
+    expanded: Boolean,
+    pinned: Boolean,
+    showDepth: Boolean,
+    onClick: () -> Unit,
+    onToggleExpanded: () -> Unit,
+    onTogglePinned: () -> Unit,
+) {
+    val folder = row.folder
+    Box(modifier = Modifier.padding(start = if (showDepth) (row.depth * 14).dp else 0.dp)) {
+        NavigationDrawerItem(
+            selected = selected,
+            onClick = onClick,
+            icon = {
+                if (showDepth && row.hasChildren) {
+                    IconButton(onClick = onToggleExpanded) {
+                        Icon(
+                            imageVector = if (expanded) {
+                                Icons.Filled.KeyboardArrowDown
+                            } else {
+                                Icons.Filled.KeyboardArrowRight
+                            },
+                            contentDescription = if (expanded) {
+                                "Свернуть «${row.label}»"
+                            } else {
+                                "Развернуть «${row.label}»"
+                            },
+                        )
+                    }
+                } else {
+                    Icon(folderIcon(folder), contentDescription = null)
+                }
+            },
+            label = {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text(
+                        text = if (showDepth) row.label else row.pathLabel,
+                        modifier = Modifier.weight(1f),
+                        style = MaterialTheme.typography.bodyMedium,
+                        fontWeight = if (row.hasChildren) FontWeight.SemiBold else FontWeight.Normal,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    if (row.unreadTotal > 0) {
+                        Text(
+                            text = row.unreadTotal.toString(),
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.primary,
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                    }
+                    IconButton(
+                        onClick = onTogglePinned,
+                        modifier = Modifier.size(32.dp),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.Star,
+                            contentDescription = if (pinned) {
+                                "Убрать «${row.pathLabel}» из избранного"
+                            } else {
+                                "В избранное: «${row.pathLabel}»"
+                            },
+                            modifier = Modifier.size(18.dp),
+                            tint = if (pinned) {
+                                MaterialTheme.colorScheme.primary
+                            } else {
+                                MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.35f)
+                            },
+                        )
+                    }
+                }
+            },
+            modifier = Modifier.padding(vertical = 1.dp),
+        )
     }
 }
 

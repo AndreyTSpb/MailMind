@@ -133,3 +133,25 @@ data class MessageEntity(
     val isClassified: Boolean
         get() = category != null
 }
+
+/**
+ * Разметка письма, привязанная к стабильному RFC Message-ID, а не к папке и UID.
+ * Нужна, чтобы при переносе письма в другой папке (новый UID) не отправлять его
+ * в ИИ заново.
+ */
+@Entity(
+    tableName = "classification_cache",
+    primaryKeys = ["accountId", "messageId"],
+)
+data class ClassificationCacheEntity(
+    val accountId: Long,
+    val messageId: String,
+    val category: String,
+    val importance: Int,
+    val needsReply: Boolean,
+    val summary: String,
+    val reason: String,
+    val confidence: Double,
+    val classifiedAt: Long,
+    val classificationSource: String,
+)
