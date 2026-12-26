@@ -86,6 +86,7 @@ fun SettingsScreen(
 ) {
     val accounts by viewModel.accounts.collectAsStateWithLifecycle()
     val activeAccountId by viewModel.activeAccountId.collectAsStateWithLifecycle()
+    val activeAccount = accounts.firstOrNull { it.id == activeAccountId }
     val ui by viewModel.ui.collectAsStateWithLifecycle()
     val pushStatus by viewModel.pushStatus.collectAsStateWithLifecycle()
     val context = LocalContext.current
@@ -397,6 +398,13 @@ fun SettingsScreen(
                     )
                 }
             }
+
+            FolderMappingSection(
+                account = activeAccount,
+                ui = ui,
+                onSelect = viewModel::setFolderMapping,
+                onUseMailMindForAll = viewModel::useMailMindForAll,
+            )
 
             SectionHeader(text = "Синхронизация и уведомления")
             Card(

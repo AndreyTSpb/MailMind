@@ -11,6 +11,7 @@ import ru.mailmind.app.data.FolderDao
 import ru.mailmind.app.data.FolderEntity
 import ru.mailmind.app.data.MessageDao
 import ru.mailmind.app.data.MessageEntity
+import ru.mailmind.app.data.SettingsStore
 import ru.mailmind.app.mail.BatchMoveData
 import ru.mailmind.app.mail.FolderSnapshot
 import ru.mailmind.app.mail.IncomingMessage
@@ -43,6 +44,7 @@ class MailRepository(
     private val folderDao: FolderDao,
     private val messageDao: MessageDao,
     private val accountRepository: AccountRepository,
+    private val settings: SettingsStore,
     private val mailService: MailService,
 ) {
     private val syncMutex = Mutex()
@@ -101,6 +103,7 @@ class MailRepository(
                 limit = limit,
                 includeFolders = includeFolders,
             )
+            response.folderSeparator?.let { settings.setFolderSeparator(accountId, it) }
             val validityChanged = knownValidity != null && response.uidValidity != null &&
                 knownValidity != response.uidValidity
             if (validityChanged) {
@@ -254,6 +257,30 @@ class MailRepository(
                     updatedAt = System.currentTimeMillis(),
                 ),
             )
+        }
+    }
+
+    /**
+     * Создаёт группу INBOX/MailMind и нужные дочерние папки на сервере.
+     * Возвращает map: ключ категории → полное серверное имя папки.
+     */
+    suspend fun ensureMailMindFolders(
+        accountId: Long,
+        childNames: Map<String, String>,
+    ): Result<Map<String, String>> {
+        if (childNames.isEmpty()) return Result.success(emptyMap())
+        return syncMutex.withLock {
+            mailResult(accountId) { account, password ->
+                val data = mailService.ensureMailMindFolders(
+                    connection = account.toConnection(),
+                    password = password,
+                    childNames = childNames,
+                )
+                settings.setFolderSeparator(accountId, data.separator)
+                ensureLocalFolder(accountId, data.parent)
+                data.children.values.forEach { ensureLocalFolder(accountId, it) }
+                data.children
+            }
         }
     }
 

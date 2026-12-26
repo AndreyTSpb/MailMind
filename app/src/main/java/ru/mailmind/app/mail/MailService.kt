@@ -8,6 +8,7 @@ import kotlinx.coroutines.withContext
 import ru.mailmind.app.model.AccountConnection
 import ru.mailmind.app.model.ConnectionSecurity
 import ru.mailmind.app.model.FolderRole
+import ru.mailmind.app.model.FolderSortTargets
 import java.io.UnsupportedEncodingException
 import java.util.Date
 import java.util.Properties
@@ -59,6 +60,8 @@ data class SyncFolderData(
     val unreadCount: Int,
     /** Все UID, реально присутствующие в папке на сервере (null — список получить не удалось). */
     val presentUids: Set<Long>? = null,
+    /** Разделитель иерархии папок, который сообщил сервер. */
+    val folderSeparator: String? = null,
 )
 
 data class BatchMoveData(
@@ -71,6 +74,12 @@ data class BatchMoveData(
 data class DraftSaveData(
     val uid: Long,
     val uidValidity: Long?,
+)
+
+data class MailMindFoldersData(
+    val parent: String,
+    val children: Map<String, String>,
+    val separator: String,
 )
 
 class IdleUnsupportedException : MailException(
@@ -148,6 +157,7 @@ class MailService(
     ): SyncFolderData = withContext(Dispatchers.IO) {
         try {
             withImap(connection, password) { store ->
+                val folderSeparator = folderSeparator(store)
                 val folders = if (includeFolders) {
                     runCatching { loadFolderSnapshots(store) }.getOrNull()
                 } else {
@@ -194,6 +204,7 @@ class MailService(
                         uidValidity = validity,
                         unreadCount = unread,
                         presentUids = presentUids,
+                        folderSeparator = folderSeparator,
                     )
                 } finally {
                     runCatching { folder.close(false) }
@@ -372,24 +383,30 @@ class MailService(
 
     private fun loadFolderSnapshots(store: Store): List<FolderSnapshot> {
         val root = store.defaultFolder
-        val result = LinkedHashMap<String, FolderSnapshot>()
+        val raw = LinkedHashMap<String, FolderSnapshot>()
+        val candidates = mutableListOf<FolderRoleCandidate>()
         val listed = root.list("*").orEmpty()
         for (folder in listed) {
             val type = runCatching { folder.type }.getOrDefault(Folder.HOLDS_MESSAGES)
             if (type and Folder.HOLDS_MESSAGES == 0) continue
             val name = runCatching { folder.fullName }.getOrNull() ?: continue
-            if (name.isBlank() || result.containsKey(name)) continue
+            if (name.isBlank() || raw.containsKey(name)) continue
             val attributes = runCatching {
                 (folder as? IMAPFolder)?.attributes?.toList().orEmpty()
             }.getOrDefault(emptyList())
             val unread = runCatching { folder.unreadMessageCount }.getOrDefault(0)
-            result[name] = FolderSnapshot(
+            raw[name] = FolderSnapshot(
                 name = name,
-                role = detectRole(name, attributes).key,
+                role = FolderRole.CUSTOM.key,
                 unreadCount = unread,
             )
+            candidates += FolderRoleCandidate(name, attributes)
         }
-        if (result.keys.none { it.equals("INBOX", ignoreCase = true) }) {
+        val roles = FolderRoleDetector.assign(candidates, folderSeparator(store)?.firstOrNull())
+        val result = raw.mapValuesTo(LinkedHashMap()) { (name, snapshot) ->
+            snapshot.copy(role = (roles[name] ?: FolderRole.CUSTOM).key)
+        }
+        if (result.values.none { it.role == FolderRole.INBOX.key }) {
             runCatching {
                 val inbox = store.getFolder("INBOX")
                 if (inbox.exists()) {
@@ -404,21 +421,10 @@ class MailService(
         return result.values.toList()
     }
 
-    private fun detectRole(name: String, attributes: List<String>): FolderRole {
-        val lowerName = name.lowercase()
-        val attrs = attributes.map { it.lowercase() }
-        return when {
-            "\\inbox" in attrs || lowerName == "inbox" -> FolderRole.INBOX
-            "\\sent" in attrs || lowerName.contains("sent") || lowerName.contains("отправлен") -> FolderRole.SENT
-            "\\drafts" in attrs || lowerName.contains("draft") || lowerName.contains("черновик") -> FolderRole.DRAFTS
-            "\\trash" in attrs || lowerName.contains("trash") || lowerName.contains("корзин") ||
-                lowerName.contains("удален") || lowerName.contains("удалён") -> FolderRole.TRASH
-            "\\junk" in attrs || lowerName.contains("junk") || lowerName.contains("spam") ||
-                lowerName.contains("спам") -> FolderRole.SPAM
-            "\\archive" in attrs || lowerName.contains("archive") || lowerName.contains("архив") -> FolderRole.ARCHIVE
-            else -> FolderRole.CUSTOM
-        }
-    }
+    private fun folderSeparator(store: Store): String? =
+        runCatching { store.defaultFolder.separator.toString() }
+            .getOrNull()
+            ?.takeIf { it.isNotEmpty() && it[0] != '\u0000' }
 
     suspend fun setFlag(
         connection: AccountConnection,
@@ -565,6 +571,59 @@ class MailService(
                 val created = folder.create(Folder.HOLDS_MESSAGES)
                 if (!created) throw MailException("Не удалось создать папку «$folderName» на сервере.")
             }
+        }
+    }
+
+    /**
+     * Создаёт (или находит) группу INBOX/MailMind и дочерние папки для категорий.
+     * Возвращает полные серверные имена, разделитель берётся у сервера.
+     */
+    suspend fun ensureMailMindFolders(
+        connection: AccountConnection,
+        password: String,
+        childNames: Map<String, String>,
+    ): MailMindFoldersData = ioOperation {
+        withImap(connection, password) { store ->
+            val inbox = store.getFolder("INBOX")
+            if (!inbox.exists()) throw MailException("В ящике не найдена папка «Входящие».")
+            val separatorChar = runCatching { inbox.separator }
+                .getOrNull()
+                ?.takeUnless { it == '\u0000' }
+                ?: '/'
+            val separator = separatorChar.toString()
+            val parentPath = "INBOX$separator${FolderSortTargets.MAILMIND_PARENT}"
+            val parent = store.getFolder(parentPath)
+            if (!parent.exists()) {
+                val created = try {
+                    parent.create(Folder.HOLDS_MESSAGES or Folder.HOLDS_FOLDERS)
+                } catch (e: Exception) {
+                    throw MailException(
+                        "Не удалось создать папку «MailMind» внутри «Входящих». " +
+                            "Возможно, сервер не поддерживает вложенные папки в INBOX.",
+                        e,
+                    )
+                }
+                if (!created) {
+                    throw MailException("Не удалось создать папку «MailMind» внутри «Входящих».")
+                }
+            }
+            val children = LinkedHashMap<String, String>()
+            for ((key, childName) in childNames) {
+                val path = parentPath + separator + childName
+                val child = store.getFolder(path)
+                if (!child.exists()) {
+                    val created = try {
+                        child.create(Folder.HOLDS_MESSAGES)
+                    } catch (e: Exception) {
+                        throw MailException("Не удалось создать папку «$path» на сервере.", e)
+                    }
+                    if (!created) {
+                        throw MailException("Не удалось создать папку «$path» на сервере.")
+                    }
+                }
+                children[key] = path
+            }
+            MailMindFoldersData(parent = parentPath, children = children, separator = separator)
         }
     }
 

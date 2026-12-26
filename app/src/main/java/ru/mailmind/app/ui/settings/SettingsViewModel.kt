@@ -16,9 +16,12 @@ import ru.mailmind.app.AppContainer
 import ru.mailmind.app.ai.AiEndpointPolicy
 import ru.mailmind.app.ai.AiPresets
 import ru.mailmind.app.data.AccountEntity
+import ru.mailmind.app.data.FolderEntity
 import ru.mailmind.app.data.SettingsStore
 import ru.mailmind.app.model.AiBackend
 import ru.mailmind.app.model.AiConfig
+import ru.mailmind.app.model.FolderSortTargets
+import ru.mailmind.app.model.MailCategory
 import ru.mailmind.app.sync.PushSyncStatus
 import ru.mailmind.app.sync.PushSyncStatusHolder
 
@@ -40,6 +43,10 @@ data class SettingsUiState(
     val saving: Boolean = false,
     val aiStatus: String? = null,
     val aiError: String? = null,
+    val mappingAccountId: Long = 0,
+    val mappingFolders: List<FolderEntity> = emptyList(),
+    val folderMappings: Map<String, String> = emptyMap(),
+    val folderSeparator: String? = null,
 )
 
 class SettingsViewModel(private val container: AppContainer) : ViewModel() {
@@ -59,6 +66,9 @@ class SettingsViewModel(private val container: AppContainer) : ViewModel() {
 
     init {
         reload()
+        viewModelScope.launch {
+            settings.activeAccountId.collect { loadFolderMapping(it) }
+        }
     }
 
     fun reload() {
@@ -82,7 +92,52 @@ class SettingsViewModel(private val container: AppContainer) : ViewModel() {
                 aiError = null,
             )
         }
+        loadFolderMapping(settings.activeAccountId.value)
     }
+
+    private fun loadFolderMapping(accountId: Long) {
+        viewModelScope.launch {
+            val folders = if (accountId == 0L) {
+                emptyList()
+            } else {
+                container.database.folderDao().getFolders(accountId)
+            }
+            val mappings = sortableCategories().associate { category ->
+                category.key to (settings.folderMapping(accountId, category) ?: FolderSortTargets.MAILMIND)
+            }
+            _ui.update {
+                it.copy(
+                    mappingAccountId = accountId,
+                    mappingFolders = folders,
+                    folderMappings = mappings,
+                    folderSeparator = settings.folderSeparator(accountId),
+                )
+            }
+        }
+    }
+
+    fun setFolderMapping(category: MailCategory, target: String) {
+        val accountId = _ui.value.mappingAccountId
+        if (accountId == 0L) return
+        settings.setFolderMapping(accountId, category, target)
+        _ui.update {
+            it.copy(folderMappings = it.folderMappings + (category.key to target))
+        }
+    }
+
+    /** Быстро вернуть все категории в группу MailMind под «Входящими». */
+    fun useMailMindForAll() {
+        val accountId = _ui.value.mappingAccountId
+        if (accountId == 0L) return
+        val categories = sortableCategories()
+        categories.forEach { settings.setFolderMapping(accountId, it, FolderSortTargets.MAILMIND) }
+        _ui.update {
+            it.copy(folderMappings = categories.associate { category -> category.key to FolderSortTargets.MAILMIND })
+        }
+    }
+
+    private fun sortableCategories(): List<MailCategory> =
+        MailCategory.entries.filter { it != MailCategory.SPAM }
 
     fun selectPreset(id: String) {
         val preset = AiPresets.byId(id)

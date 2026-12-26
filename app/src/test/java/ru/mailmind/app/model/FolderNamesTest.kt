@@ -25,4 +25,26 @@ class FolderNamesTest {
             MailCategory.WORK.aiFolderNameFor(MailProvider.MAIL_RU),
         )
     }
+
+    @Test
+    fun mailMindChildrenLiveInsideInboxAndUseSafeNames() {
+        assertEquals(
+            "INBOX/MailMind/Work",
+            FolderSortTargets.mailMindPath(MailProvider.YANDEX, MailCategory.WORK, "/"),
+        )
+        assertEquals(
+            "INBOX/MailMind/Работа",
+            FolderSortTargets.mailMindPath(MailProvider.MAIL_RU, MailCategory.WORK, "/"),
+        )
+        assertEquals("Рассылки", MailCategory.PROMO.mailMindChildNameFor(MailProvider.MAIL_RU))
+        assertEquals(
+            "INBOX|MailMind|Bills",
+            FolderSortTargets.mailMindPath(MailProvider.YANDEX, MailCategory.BILLS, "|"),
+        )
+        val yandexChildren = MailCategory.entries
+            .filter { it != MailCategory.SPAM }
+            .map { it.mailMindChildNameFor(MailProvider.YANDEX) }
+        assertTrue(yandexChildren.all { it.all { char -> char.code < 128 } })
+        assertEquals(6, yandexChildren.toSet().size)
+    }
 }

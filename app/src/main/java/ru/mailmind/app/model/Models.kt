@@ -140,6 +140,38 @@ fun MailCategory.aiFolderNameFor(provider: MailProvider): String = when {
     else -> "MailMind-Other"
 }
 
+/** Имя дочерней папки внутри INBOX/MailMind. Для Яндекса — короткое ASCII. */
+fun MailCategory.mailMindChildNameFor(provider: MailProvider): String = when (provider) {
+    MailProvider.YANDEX -> when (this) {
+        MailCategory.WORK -> "Work"
+        MailCategory.PERSONAL -> "Personal"
+        MailCategory.BILLS -> "Bills"
+        MailCategory.PROMO -> "Promo"
+        MailCategory.NOTIFICATION -> "Notify"
+        MailCategory.OTHER -> "Other"
+        MailCategory.SPAM -> "Spam"
+    }
+    else -> when (this) {
+        MailCategory.PROMO -> "Рассылки"
+        else -> title
+    }
+}
+
+/** Значения настройки «куда складывать категорию». */
+object FolderSortTargets {
+    const val NONE = "__none__"
+    const val MAILMIND = "__mailmind__"
+    const val MAILMIND_PARENT = "MailMind"
+
+    fun isServiceValue(target: String?): Boolean = target == NONE || target == MAILMIND
+
+    fun mailMindParentPath(separator: String): String =
+        "INBOX$separator$MAILMIND_PARENT"
+
+    fun mailMindPath(provider: MailProvider, category: MailCategory, separator: String): String =
+        mailMindParentPath(separator) + separator + category.mailMindChildNameFor(provider)
+}
+
 fun String.toMailProvider(): MailProvider {
     val domain = substringAfterLast('@', "").lowercase()
     return MailProvider.entries.firstOrNull { it.domains.any { d -> domain == d || domain.endsWith(".$d") } }

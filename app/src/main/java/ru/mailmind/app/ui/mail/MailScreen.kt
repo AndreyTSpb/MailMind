@@ -97,6 +97,8 @@ import ru.mailmind.app.repository.MailRepository
 import ru.mailmind.app.ui.CategoryBadge
 import ru.mailmind.app.ui.EmptyState
 import ru.mailmind.app.ui.ErrorBanner
+import ru.mailmind.app.ui.FolderTreeRow
+import ru.mailmind.app.ui.buildFolderTreeRows
 import ru.mailmind.app.ui.categoryColor
 import ru.mailmind.app.ui.folderDisplayName
 import ru.mailmind.app.ui.formatMailDate
@@ -124,6 +126,7 @@ fun MailScreen(
     val searchActive by viewModel.searchActive.collectAsStateWithLifecycle()
     val syncing by viewModel.syncing.collectAsStateWithLifecycle()
     val clearingFolder by viewModel.clearingFolder.collectAsStateWithLifecycle()
+    val folderSeparator by viewModel.folderSeparator.collectAsStateWithLifecycle()
 
     val drawerState = rememberDrawerState(DrawerValue.Closed)
     val scope = rememberCoroutineScope()
@@ -151,7 +154,11 @@ fun MailScreen(
     val isDraftFolder = selectedFolderEntity?.roleEnum == FolderRole.DRAFTS
     val isTrashFolder = selectedFolderEntity?.roleEnum == FolderRole.TRASH
     val isSpamFolder = selectedFolderEntity?.roleEnum == FolderRole.SPAM
-    val title = selectedFolderEntity?.let { folderDisplayName(it) }
+    val folderRows = remember(folders, folderSeparator) {
+        buildFolderTreeRows(folders, folderSeparator?.firstOrNull())
+    }
+    val title = folderRows.firstOrNull { it.folder.name == selectedFolder }?.label
+        ?: selectedFolderEntity?.let { folderDisplayName(it) }
         ?: if (selectedFolder == MailRepository.INBOX) {
             FolderRole.INBOX.title
         } else {
@@ -164,7 +171,7 @@ fun MailScreen(
             DrawerContent(
                 accounts = accounts,
                 activeAccount = account,
-                folders = folders,
+                folderRows = folderRows,
                 selectedFolder = selectedFolder,
                 onAccountSelected = {
                     viewModel.onAccountSelected(it)
@@ -434,7 +441,7 @@ fun MailScreen(
 private fun DrawerContent(
     accounts: List<AccountEntity>,
     activeAccount: AccountEntity?,
-    folders: List<FolderEntity>,
+    folderRows: List<FolderTreeRow>,
     selectedFolder: String,
     onAccountSelected: (Long) -> Unit,
     onFolderSelected: (String) -> Unit,
@@ -508,32 +515,38 @@ private fun DrawerContent(
                     modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
                 )
             }
-            items(folders, key = { it.name }) { folder ->
-                NavigationDrawerItem(
-                    selected = folder.name == selectedFolder,
-                    onClick = { onFolderSelected(folder.name) },
-                    icon = { Icon(folderIcon(folder), contentDescription = null) },
-                    label = {
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            Text(
-                                text = folderDisplayName(folder),
-                                modifier = Modifier.weight(1f),
-                                style = MaterialTheme.typography.bodyMedium,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                            if (folder.unreadCount > 0) {
+            items(folderRows, key = { it.folder.name }) { row ->
+                val folder = row.folder
+                Box(
+                    modifier = Modifier.padding(start = (row.depth * 14).dp),
+                ) {
+                    NavigationDrawerItem(
+                        selected = folder.name == selectedFolder,
+                        onClick = { onFolderSelected(folder.name) },
+                        icon = { Icon(folderIcon(folder), contentDescription = null) },
+                        label = {
+                            Row(verticalAlignment = Alignment.CenterVertically) {
                                 Text(
-                                    text = folder.unreadCount.toString(),
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = MaterialTheme.colorScheme.primary,
-                                    fontWeight = FontWeight.SemiBold,
+                                    text = row.label,
+                                    modifier = Modifier.weight(1f),
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    fontWeight = if (row.hasChildren) FontWeight.SemiBold else FontWeight.Normal,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
                                 )
+                                if (folder.unreadCount > 0) {
+                                    Text(
+                                        text = folder.unreadCount.toString(),
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.primary,
+                                        fontWeight = FontWeight.SemiBold,
+                                    )
+                                }
                             }
-                        }
-                    },
-                    modifier = Modifier.padding(vertical = 1.dp),
-                )
+                        },
+                        modifier = Modifier.padding(vertical = 1.dp),
+                    )
+                }
             }
         }
     }

@@ -28,6 +28,7 @@ class AppContainer(context: Context) {
         folderDao = database.folderDao(),
         messageDao = database.messageDao(),
         accountRepository = accountRepository,
+        settings = settingsStore,
         mailService = mailService,
     )
     val aiClient: AiClient = AiClient()

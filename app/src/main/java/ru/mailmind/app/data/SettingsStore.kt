@@ -7,6 +7,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import ru.mailmind.app.ai.AiPresets
 import ru.mailmind.app.model.AiBackend
 import ru.mailmind.app.model.AiConfig
+import ru.mailmind.app.model.MailCategory
 
 class SettingsStore(context: Context, private val secrets: SecretStore) {
     private val prefs = context.applicationContext
@@ -42,6 +43,20 @@ class SettingsStore(context: Context, private val secrets: SecretStore) {
 
     fun backgroundSync(): Boolean = prefs.getBoolean(KEY_BACKGROUND_SYNC, true)
     fun setBackgroundSync(value: Boolean) = prefs.edit().putBoolean(KEY_BACKGROUND_SYNC, value).apply()
+    fun folderSeparator(accountId: Long): String? = prefs.getString(folderSeparatorKey(accountId), null)
+    fun setFolderSeparator(accountId: Long, separator: String) {
+        if (separator.isNotEmpty()) {
+            prefs.edit().putString(folderSeparatorKey(accountId), separator).apply()
+        }
+    }
+
+    /** null — пользователь ещё не выбирал; автосортировка использует вложенный MailMind. */
+    fun folderMapping(accountId: Long, category: MailCategory): String? =
+        prefs.getString(folderMappingKey(accountId, category), null)
+
+    fun setFolderMapping(accountId: Long, category: MailCategory, target: String) {
+        prefs.edit().putString(folderMappingKey(accountId, category), target).apply()
+    }
     fun idleSyncEnabled(): Boolean = prefs.getBoolean(KEY_IDLE_SYNC, true)
     fun setIdleSyncEnabled(value: Boolean) = prefs.edit().putBoolean(KEY_IDLE_SYNC, value).apply()
     fun notificationsEnabled(): Boolean = prefs.getBoolean(KEY_NOTIFICATIONS, true)
@@ -128,6 +143,9 @@ class SettingsStore(context: Context, private val secrets: SecretStore) {
         const val DEFAULT_MODEL = "deepseek-chat"
         const val DEFAULT_GIGA_SCOPE = "GIGACHAT_API_PERS"
         private const val KEY_ACTIVE_ACCOUNT = "active_account_id"
+        private fun folderSeparatorKey(accountId: Long) = "folder_separator_$accountId"
+        private fun folderMappingKey(accountId: Long, category: MailCategory) =
+            "folder_mapping_${accountId}_${category.key}"
         private const val KEY_AI_ENABLED = "ai_enabled"
         private const val KEY_AI_PRESET = "ai_preset"
         private const val KEY_AI_BASE_URL = "ai_base_url"

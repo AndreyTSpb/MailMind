@@ -362,6 +362,52 @@ class MailServiceIntegrationTest {
         assertEquals(0, service.deleteAllMessages(connection, PASSWORD, "INBOX"))
     }
 
+    @Test
+    fun createsNestedMailMindFoldersUsingServerSeparator() = runBlocking {
+        val first = service.ensureMailMindFolders(
+            connection = connection,
+            password = PASSWORD,
+            childNames = mapOf("WORK" to "Work", "BILLS" to "Bills"),
+        )
+        assertEquals("INBOX" + first.separator + "MailMind", first.parent)
+        assertEquals(
+            first.parent + first.separator + "Work",
+            first.children["WORK"],
+        )
+        assertEquals(
+            first.parent + first.separator + "Bills",
+            first.children["BILLS"],
+        )
+
+        // Повторный вызов находит уже созданные папки и не падает.
+        val second = service.ensureMailMindFolders(
+            connection = connection,
+            password = PASSWORD,
+            childNames = mapOf("WORK" to "Work", "PROMO" to "Promo"),
+        )
+        assertEquals(first.parent, second.parent)
+        assertEquals(first.children["WORK"], second.children["WORK"])
+        assertEquals(
+            second.parent + second.separator + "Promo",
+            second.children["PROMO"],
+        )
+
+        val sync = service.syncFolder(
+            connection = connection,
+            password = PASSWORD,
+            folderName = "INBOX",
+            sinceUid = 0,
+            knownUidValidity = null,
+            limit = 40,
+            includeFolders = true,
+        )
+        assertEquals(second.separator, sync.folderSeparator)
+        val roles = sync.folders.orEmpty().associate { it.name to it.role }
+        assertEquals("CUSTOM", roles[first.parent])
+        assertEquals("CUSTOM", roles[first.children["WORK"]])
+        assertEquals("CUSTOM", roles[second.children["PROMO"]])
+    }
+
     companion object {
         private const val USER = "user@example.com"
         private const val PASSWORD = "app-password"

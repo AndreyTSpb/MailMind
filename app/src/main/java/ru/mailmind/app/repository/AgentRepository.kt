@@ -13,13 +13,15 @@ import ru.mailmind.app.data.FolderDao
 import ru.mailmind.app.data.MessageDao
 import ru.mailmind.app.data.MessageEntity
 import ru.mailmind.app.data.SettingsStore
+import ru.mailmind.app.mail.MailException
 import ru.mailmind.app.model.AiBackend
 import ru.mailmind.app.model.AutoSortPolicy
 import ru.mailmind.app.model.ClassificationInput
 import ru.mailmind.app.model.ClassificationResult
+import ru.mailmind.app.model.FolderSortTargets
 import ru.mailmind.app.model.MailCategory
 import ru.mailmind.app.model.MailProvider
-import ru.mailmind.app.model.aiFolderNameFor
+import ru.mailmind.app.model.mailMindChildNameFor
 
 data class AgentResult(
     val processed: Int,
@@ -179,16 +181,53 @@ class AgentRepository(
         account: AccountEntity,
         candidates: List<Pair<MessageEntity, ClassificationResult>>,
     ): SortOutcome {
-        val grouped = LinkedHashMap<String, MutableList<Long>>()
+        val byCategory = LinkedHashMap<MailCategory, MutableList<Long>>()
         for ((message, result) in candidates) {
             if (!isAutoSortable(result, message)) continue
-            val target = resolveFolderName(account, result.category)
-            grouped.getOrPut(target) { mutableListOf() } += message.id
+            byCategory.getOrPut(result.category) { mutableListOf() } += message.id
         }
+        if (byCategory.isEmpty()) return SortOutcome(0, null)
+
+        val targets = LinkedHashMap<String, MutableList<Long>>()
+        val createCategories = LinkedHashSet<MailCategory>()
+        for ((category, ids) in byCategory) {
+            val target = settings.folderMapping(account.id, category) ?: FolderSortTargets.MAILMIND
+            when (target) {
+                FolderSortTargets.NONE -> Unit
+                FolderSortTargets.MAILMIND -> createCategories += category
+                else -> {
+                    val folder = folderDao.getFolder(account.id, target)
+                    if (folder == null) {
+                        return SortOutcome(
+                            0,
+                            "Папка назначения «$target» не найдена. " +
+                                "Проверьте настройки сортировки папок для этого ящика.",
+                        )
+                    }
+                    targets.getOrPut(folder.name) { mutableListOf() } += ids
+                }
+            }
+        }
+        if (createCategories.isNotEmpty()) {
+            val resolved = resolveMailMindTargets(account, createCategories)
+            if (resolved.isFailure) {
+                return SortOutcome(
+                    0,
+                    resolved.exceptionOrNull()?.message ?: "Не удалось подготовить папки MailMind.",
+                )
+            }
+            val paths = resolved.getOrThrow()
+            for (category in createCategories) {
+                val path = paths[category]
+                    ?: return SortOutcome(0, "Не удалось определить папку MailMind для «${category.title}».")
+                targets.getOrPut(path) { mutableListOf() } += byCategory[category].orEmpty()
+            }
+        }
+
         var moved = 0
         var error: String? = null
         val yandex = account.providerEnum == MailProvider.YANDEX
-        for ((index, entry) in grouped.entries.withIndex()) {
+        for ((index, entry) in targets.entries.withIndex()) {
             val (target, ids) = entry
             val moveResult = mailRepository.moveMessages(account.id, ids, target)
             if (moveResult.isSuccess) {
@@ -200,18 +239,44 @@ class AgentRepository(
             }
             // Яндекс ограничивает частоту подключений: не открываем следующее
             // соединение сразу после предыдущего.
-            if (yandex && index < grouped.size - 1) delay(YANDEX_BATCH_PAUSE_MS)
+            if (yandex && index < targets.size - 1) delay(YANDEX_BATCH_PAUSE_MS)
         }
         return SortOutcome(moved, error)
     }
 
-    private suspend fun resolveFolderName(account: AccountEntity, category: MailCategory): String {
-        if (account.providerEnum == MailProvider.YANDEX) {
-            // Если старые длинные папки всё же успели создаться, переиспользуем их.
-            val legacy = folderDao.getFolder(account.id, category.aiFolderName)
-            if (legacy != null) return legacy.name
+    private suspend fun resolveMailMindTargets(
+        account: AccountEntity,
+        categories: Set<MailCategory>,
+    ): Result<Map<MailCategory, String>> {
+        val separator = settings.folderSeparator(account.id)
+        if (separator != null) {
+            val expected = categories.associateWith { category ->
+                FolderSortTargets.mailMindPath(account.providerEnum, category, separator)
+            }
+            if (expected.values.all { folderDao.getFolder(account.id, it) != null }) {
+                return Result.success(expected)
+            }
         }
-        return category.aiFolderNameFor(account.providerEnum)
+        val childNames = categories.associate { category ->
+            category.key to category.mailMindChildNameFor(account.providerEnum)
+        }
+        val ensured = mailRepository.ensureMailMindFolders(account.id, childNames)
+        if (ensured.isFailure) {
+            return Result.failure(
+                ensured.exceptionOrNull()
+                    ?: MailException("Не удалось создать папки MailMind под «Входящими»."),
+            )
+        }
+        val paths = ensured.getOrThrow()
+        val result = LinkedHashMap<MailCategory, String>()
+        for (category in categories) {
+            val path = paths[category.key]
+                ?: return Result.failure(
+                    MailException("Сервер не вернул папку MailMind для категории «${category.title}»."),
+                )
+            result[category] = path
+        }
+        return Result.success(result)
     }
 
     private data class SortOutcome(val moved: Int, val error: String?)

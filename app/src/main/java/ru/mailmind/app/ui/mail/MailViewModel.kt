@@ -81,12 +81,25 @@ class MailViewModel(private val container: AppContainer) : ViewModel() {
     val searchActive = MutableStateFlow(false)
     val syncing = MutableStateFlow(false)
     val clearingFolder = MutableStateFlow<String?>(null)
+    private val _folderSeparator = MutableStateFlow<String?>(null)
+    val folderSeparator: StateFlow<String?> = _folderSeparator
 
     private val _events = MutableSharedFlow<String>(extraBufferCapacity = 2)
     val events: SharedFlow<String> = _events
     private val _undoRequests = MutableSharedFlow<UndoDeleteRequest>(extraBufferCapacity = 4)
     val undoRequests: SharedFlow<UndoDeleteRequest> = _undoRequests
     private val deletingIds = mutableSetOf<Long>()
+
+    init {
+        viewModelScope.launch {
+            accountSelection
+                .map { it.account?.id }
+                .distinctUntilChanged()
+                .collect { id ->
+                    _folderSeparator.value = id?.let { settings.folderSeparator(it) }
+                }
+        }
+    }
 
     val folders: StateFlow<List<FolderEntity>> = activeAccount
         .map { it?.id }
@@ -362,6 +375,9 @@ class MailViewModel(private val container: AppContainer) : ViewModel() {
                 _events.tryEmit(MailErrors.userMessage(e))
             } finally {
                 syncing.value = false
+                if (activeAccount.value?.id == accountId) {
+                    _folderSeparator.value = settings.folderSeparator(accountId)
+                }
             }
         }
     }
