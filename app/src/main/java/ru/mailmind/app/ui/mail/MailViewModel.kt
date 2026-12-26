@@ -80,6 +80,7 @@ class MailViewModel(private val container: AppContainer) : ViewModel() {
     val searchQuery = MutableStateFlow("")
     val searchActive = MutableStateFlow(false)
     val syncing = MutableStateFlow(false)
+    val clearingFolder = MutableStateFlow<String?>(null)
 
     private val _events = MutableSharedFlow<String>(extraBufferCapacity = 2)
     val events: SharedFlow<String> = _events
@@ -270,6 +271,42 @@ class MailViewModel(private val container: AppContainer) : ViewModel() {
         selectedFolder.value = folderName
         selectedCategory.value = null
         activeAccount.value?.let { startSync(it.id, folderName, includeFolders = false) }
+    }
+
+    /** Полностью очищает «Корзину» или «Спам» на сервере и локально. */
+    fun emptyFolder(folderName: String) {
+        if (clearingFolder.value != null) return
+        val accountId = activeAccount.value?.id
+        if (accountId == null) {
+            _events.tryEmit("Нет активного почтового ящика.")
+            return
+        }
+        clearingFolder.value = folderName
+        viewModelScope.launch {
+            try {
+                val result = mailRepository.emptyFolder(accountId, folderName)
+                if (result.isSuccess) {
+                    val deleted = result.getOrThrow()
+                    _events.tryEmit(
+                        if (deleted > 0) {
+                            "Папка очищена. Удалено писем: $deleted."
+                        } else {
+                            "В папке не было писем."
+                        },
+                    )
+                } else {
+                    _events.tryEmit(
+                        result.exceptionOrNull()?.message ?: "Не удалось очистить папку.",
+                    )
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                _events.tryEmit(MailErrors.userMessage(e))
+            } finally {
+                clearingFolder.value = null
+            }
+        }
     }
 
     fun selectCategory(category: MailCategory?) {

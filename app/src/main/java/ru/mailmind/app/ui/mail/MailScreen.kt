@@ -123,11 +123,13 @@ fun MailScreen(
     val searchQuery by viewModel.searchQuery.collectAsStateWithLifecycle()
     val searchActive by viewModel.searchActive.collectAsStateWithLifecycle()
     val syncing by viewModel.syncing.collectAsStateWithLifecycle()
+    val clearingFolder by viewModel.clearingFolder.collectAsStateWithLifecycle()
 
     val drawerState = rememberDrawerState(DrawerValue.Closed)
     val scope = rememberCoroutineScope()
     val snackbarHostState = remember { SnackbarHostState() }
     var messageToDeletePermanently by remember { mutableStateOf<MessageEntity?>(null) }
+    var folderToClear by remember { mutableStateOf<String?>(null) }
 
     LaunchedEffect(Unit) {
         viewModel.events.collect { snackbarHostState.showSnackbar(it) }
@@ -148,6 +150,7 @@ fun MailScreen(
     val selectedFolderEntity = folders.firstOrNull { it.name == selectedFolder }
     val isDraftFolder = selectedFolderEntity?.roleEnum == FolderRole.DRAFTS
     val isTrashFolder = selectedFolderEntity?.roleEnum == FolderRole.TRASH
+    val isSpamFolder = selectedFolderEntity?.roleEnum == FolderRole.SPAM
     val title = selectedFolderEntity?.let { folderDisplayName(it) }
         ?: if (selectedFolder == MailRepository.INBOX) {
             FolderRole.INBOX.title
@@ -276,6 +279,34 @@ fun MailScreen(
                 if (pendingCount > 0 && selectedFolder == MailRepository.INBOX) {
                     PendingCard(count = pendingCount, onOpenAgent = onOpenAgent)
                 }
+                if (isTrashFolder || isSpamFolder) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 16.dp, vertical = 2.dp),
+                        horizontalArrangement = Arrangement.End,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        if (clearingFolder == selectedFolder) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(18.dp),
+                                strokeWidth = 2.dp,
+                            )
+                            Spacer(Modifier.width(8.dp))
+                        }
+                        TextButton(
+                            onClick = { folderToClear = selectedFolder },
+                            enabled = clearingFolder != selectedFolder,
+                        ) {
+                            Icon(
+                                imageVector = Icons.Filled.Delete,
+                                contentDescription = null,
+                                modifier = Modifier.size(18.dp),
+                            )
+                            Text(if (isTrashFolder) " Очистить Корзину" else " Очистить Спам")
+                        }
+                    }
+                }
                 if (messages.isEmpty()) {
                     Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                         EmptyState(
@@ -283,12 +314,15 @@ fun MailScreen(
                                 searchQuery.isNotBlank() -> "Ничего не найдено"
                                 selectedCategory != null -> "В этой категории пока нет писем"
                                 isDraftFolder -> "Черновиков нет"
+                                isTrashFolder -> "Корзина пуста"
+                                isSpamFolder -> "Спам пуст"
                                 else -> "Писем нет"
                             },
                             subtitle = when {
                                 searchQuery.isNotBlank() -> "Попробуйте изменить запрос."
                                 selectedCategory != null -> "Снимите фильтр категории, чтобы увидеть все письма папки."
                                 isDraftFolder -> "Нажмите «Написать», чтобы начать письмо. Черновик сохранится здесь автоматически."
+                                isTrashFolder || isSpamFolder -> "В этой папке нет писем."
                                 else -> "Нажмите «Проверить почту», чтобы забрать новые письма с сервера."
                             },
                             actionLabel = if (searchQuery.isBlank() && selectedCategory == null) {
@@ -356,6 +390,41 @@ fun MailScreen(
             },
             dismissButton = {
                 TextButton(onClick = { messageToDeletePermanently = null }) { Text("Отмена") }
+            },
+        )
+    }
+
+    folderToClear?.let { folderName ->
+        val targetFolder = folders.firstOrNull { it.name == folderName }
+        val targetIsTrash = targetFolder?.roleEnum == FolderRole.TRASH
+        val folderTitle = targetFolder?.let { folderDisplayName(it) } ?: folderName
+        val inProgress = clearingFolder == folderName
+        AlertDialog(
+            onDismissRequest = { if (!inProgress) folderToClear = null },
+            title = {
+                Text(if (targetIsTrash) "Очистить «Корзину»?" else "Очистить «Спам»?")
+            },
+            text = {
+                Text(
+                    "Все письма из папки «$folderTitle» будут удалены с сервера " +
+                        "без возможности восстановления. Это действие нельзя отменить.",
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        folderToClear = null
+                        viewModel.emptyFolder(folderName)
+                    },
+                    enabled = !inProgress,
+                ) {
+                    Text("Очистить", color = MaterialTheme.colorScheme.error)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { folderToClear = null }, enabled = !inProgress) {
+                    Text("Отмена")
+                }
             },
         )
     }

@@ -532,6 +532,37 @@ class MailRepository(
         }
     }
 
+    /**
+     * Полностью очищает серверную «Корзину» или «Спам» одним подключением.
+     * Удаляются все письма папки на сервере, включая ещё не загруженные на устройство.
+     */
+    suspend fun emptyFolder(accountId: Long, folderName: String): Result<Int> {
+        val folder = folderDao.getFolder(accountId, folderName)
+            ?: return Result.failure(MailException("Папка не найдена в локальном списке."))
+        if (folder.roleEnum != FolderRole.TRASH && folder.roleEnum != FolderRole.SPAM) {
+            return Result.failure(MailException("Очищать можно только «Корзину» и «Спам»."))
+        }
+        return syncMutex.withLock {
+            mailResult(accountId) { account, password ->
+                val deleted = mailService.deleteAllMessages(
+                    connection = account.toConnection(),
+                    password = password,
+                    folderName = folder.name,
+                )
+                messageDao.deleteForFolder(accountId, folder.name)
+                folderDao.updateCursor(
+                    accountId = accountId,
+                    name = folder.name,
+                    uid = folder.lastSeenUid,
+                    validity = folder.lastUidValidity,
+                    unread = 0,
+                    now = System.currentTimeMillis(),
+                )
+                deleted
+            }
+        }
+    }
+
     private suspend fun <T> mailResult(
         accountId: Long,
         block: suspend (AccountEntity, String) -> T,

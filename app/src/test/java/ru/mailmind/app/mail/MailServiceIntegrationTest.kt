@@ -327,6 +327,36 @@ class MailServiceIntegrationTest {
         assertTrue(afterDelete.messages.isEmpty())
     }
 
+    @Test
+    fun deletesAllMessagesInFolderInOneOperation() = runBlocking {
+        service.sendMessage(connection, PASSWORD, USER, "Спам 1", "Текст 1", null)
+        service.sendMessage(connection, PASSWORD, USER, "Спам 2", "Текст 2", null)
+        val before = service.syncFolder(
+            connection = connection,
+            password = PASSWORD,
+            folderName = "INBOX",
+            sinceUid = 0,
+            knownUidValidity = null,
+            limit = 40,
+            includeFolders = true,
+        )
+        assertEquals(2, before.messages.size)
+
+        val deleted = service.deleteAllMessages(connection, PASSWORD, "INBOX")
+        assertEquals(2, deleted)
+        val after = service.syncFolder(
+            connection = connection,
+            password = PASSWORD,
+            folderName = "INBOX",
+            sinceUid = 0,
+            knownUidValidity = null,
+            limit = 40,
+            includeFolders = false,
+        )
+        assertTrue(after.messages.isEmpty())
+        assertEquals(0, service.deleteAllMessages(connection, PASSWORD, "INBOX"))
+    }
+
     companion object {
         private const val USER = "user@example.com"
         private const val PASSWORD = "app-password"

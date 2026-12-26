@@ -670,6 +670,31 @@ class MailService(
         }
     }
 
+    /**
+     * Удаляет все письма папки на сервере в одном IMAP-подключении.
+     * Используется для очистки «Корзины» и «Спама».
+     */
+    suspend fun deleteAllMessages(
+        connection: AccountConnection,
+        password: String,
+        folderName: String,
+    ): Int = ioOperation {
+        withImap(connection, password) { store ->
+            val folder = store.getFolder(folderName)
+            if (!folder.exists()) return@withImap 0
+            folder.open(Folder.READ_WRITE)
+            try {
+                val messages = folder.messages
+                if (messages.isEmpty()) return@withImap 0
+                folder.setFlags(messages, Flags(Flags.Flag.DELETED), true)
+                folder.expunge()
+                messages.size
+            } finally {
+                runCatching { folder.close(false) }
+            }
+        }
+    }
+
     private fun findMessageUid(
         folder: Folder,
         uidFolder: UIDFolder?,
