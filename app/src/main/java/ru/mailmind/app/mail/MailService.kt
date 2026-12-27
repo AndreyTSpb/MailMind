@@ -395,6 +395,58 @@ class MailService(
         }
     }
 
+    /** Скачивает содержимое вложения по индексу из списка имён, сохранённых при разборе письма. */
+    suspend fun downloadAttachment(
+        connection: AccountConnection,
+        password: String,
+        folderName: String,
+        uid: Long,
+        index: Int,
+    ): MimeBodyExtractor.AttachmentContent = ioOperation {
+        withImap(connection, password) { store ->
+            val folder = store.getFolder(folderName)
+            if (!folder.exists()) throw MailException("Папка «$folderName» не найдена на сервере.")
+            val uidFolder = folder as? UIDFolder
+                ?: throw MailException("Сервер не поддерживает UID-адресацию писем.")
+            folder.open(Folder.READ_ONLY)
+            try {
+                val message = uidFolder.getMessageByUID(uid)
+                    ?: throw MailException("Письмо не найдено на сервере. Возможно, оно уже перемещено или удалено.")
+                bodyExtractor.readAttachment(message, index, MAX_ATTACHMENT_SIZE)
+                    ?: throw MailException("Вложение не найдено в письме.")
+            } finally {
+                runCatching { folder.close(false) }
+            }
+        }
+    }
+
+    /** Загружает исходное HTML-тело письма с сервера; null — HTML-части нет. */
+    suspend fun fetchHtmlMessage(
+        connection: AccountConnection,
+        password: String,
+        folderName: String,
+        uid: Long,
+    ): String? = ioOperation {
+        withImap(connection, password) { store ->
+            val folder = store.getFolder(folderName)
+            if (!folder.exists()) throw MailException("Папка «$folderName» не найдена на сервере.")
+            val uidFolder = folder as? UIDFolder
+                ?: throw MailException("Сервер не поддерживает UID-адресацию писем.")
+            folder.open(Folder.READ_ONLY)
+            try {
+                val message = uidFolder.getMessageByUID(uid)
+                    ?: throw MailException("Письмо не найдено на сервере. Возможно, оно уже перемещено или удалено.")
+                bodyExtractor.extractHtmlDocument(message)
+            } finally {
+                runCatching { folder.close(false) }
+            }
+        }
+    }
+
+    private companion object {
+        const val MAX_ATTACHMENT_SIZE = 25 * 1024 * 1024
+    }
+
     private fun fetchMessages(
         folder: Folder,
         uidFolder: UIDFolder,
@@ -873,14 +925,66 @@ class MailService(
         subject: String,
         body: String,
         inReplyTo: String?,
-    ) = ioOperation {
+        cc: String = "",
+        bcc: String = "",
+    ): String = ioOperation {
+        var sentMessageId = ""
         withSmtp(connection, password) { transport ->
             val session = smtpSession(connection)
-            val message = buildOutgoingMessage(session, connection, to, subject, body, inReplyTo)
+            val message = buildOutgoingMessage(session, connection, to, subject, body, inReplyTo, cc = cc, bcc = bcc)
             try {
                 transport.sendMessage(message, message.allRecipients)
+                sentMessageId = runCatching { message.messageID }.getOrNull().orEmpty()
             } finally {
                 runCatching { transport.close() }
+            }
+        }
+        sentMessageId
+    }
+
+    /**
+     * Добавляет копию отправленного письма в папку «Отправленные».
+     * Если письмо с таким Message-ID там уже есть, повторно не добавляет.
+     */
+    suspend fun appendSentCopy(
+        connection: AccountConnection,
+        password: String,
+        folderName: String,
+        to: String,
+        cc: String,
+        subject: String,
+        body: String,
+        inReplyTo: String?,
+        messageId: String,
+    ): Boolean = ioOperation {
+        withImap(connection, password) { store ->
+            val folder = store.getFolder(folderName)
+            if (!folder.exists()) throw MailException("Папка «$folderName» не найдена на сервере.")
+            val imapFolder = folder as? IMAPFolder
+                ?: throw MailException("Сервер не поддерживает сохранение копии в «Отправленные».")
+            folder.open(Folder.READ_WRITE)
+            try {
+                val uidFolder = folder as? UIDFolder
+                if (messageId.isNotBlank() && uidFolder != null &&
+                    findMessageUid(folder, uidFolder, messageId, excludeUid = null) != null
+                ) {
+                    return@withImap false
+                }
+                val message = buildOutgoingMessage(
+                    session = imapSession(connection),
+                    connection = connection,
+                    to = to,
+                    cc = cc,
+                    subject = subject,
+                    body = body,
+                    inReplyTo = inReplyTo,
+                    messageId = messageId.takeIf { it.isNotBlank() },
+                    draft = false,
+                )
+                imapFolder.appendUIDMessages(arrayOf(message))
+                true
+            } finally {
+                runCatching { folder.close(false) }
             }
         }
     }
@@ -899,6 +1003,7 @@ class MailService(
         subject: String,
         body: String,
         inReplyTo: String?,
+        cc: String = "",
     ): DraftSaveData = ioOperation {
         withImap(connection, password) { store ->
             val folder = store.getFolder(folderName)
@@ -910,6 +1015,7 @@ class MailService(
                 session = session,
                 connection = connection,
                 to = to,
+                cc = cc,
                 subject = subject,
                 body = body,
                 inReplyTo = inReplyTo,
@@ -1110,6 +1216,8 @@ class MailService(
         inReplyTo: String?,
         messageId: String? = null,
         draft: Boolean = false,
+        cc: String = "",
+        bcc: String = "",
     ): MimeMessage {
         val safeRecipients = to.replace("\r", " ").replace("\n", " ").trim()
         val parsedRecipients = try {
@@ -1142,6 +1250,25 @@ class MailService(
         message.setFrom(from)
         if (recipients.isNotEmpty()) {
             message.setRecipients(Message.RecipientType.TO, recipients)
+        }
+        val parsedCc = runCatching { InternetAddress.parse(cc.replace("\r", " ").replace("\n", " ").trim(), true) }
+            .getOrElse {
+                if (draft) emptyArray() else throw MailException("Проверьте адреса копии (Cc).", it)
+            }
+        if (parsedCc.isNotEmpty()) {
+            message.setRecipients(Message.RecipientType.CC, parsedCc)
+        }
+        val parsedBcc = runCatching { InternetAddress.parse(bcc.replace("\r", " ").replace("\n", " ").trim(), true) }
+            .getOrElse {
+                if (draft) emptyArray() else throw MailException("Проверьте адреса скрытой копии (Bcc).", it)
+            }
+        if (parsedBcc.isNotEmpty()) {
+            message.setRecipients(Message.RecipientType.BCC, parsedBcc)
+        }
+        if (!draft) {
+            for (address in parsedCc + parsedBcc) {
+                if (!address.address.contains('@')) throw MailException("Проверьте адреса копии.")
+            }
         }
         val safeSubject = subject.replace("\r", " ").replace("\n", " ").trim()
         if (!draft || safeSubject.isNotEmpty()) {

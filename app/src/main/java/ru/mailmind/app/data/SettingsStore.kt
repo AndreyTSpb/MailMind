@@ -69,6 +69,9 @@ class SettingsStore(context: Context, private val secrets: SecretStore) {
     fun setNotificationsGrouped(value: Boolean) =
         prefs.edit().putBoolean(KEY_NOTIFICATIONS_GROUPED, value).apply()
 
+    fun saveSentCopy(): Boolean = prefs.getBoolean(KEY_SAVE_SENT_COPY, true)
+    fun setSaveSentCopy(value: Boolean) = prefs.edit().putBoolean(KEY_SAVE_SENT_COPY, value).apply()
+
     fun quietHoursEnabled(): Boolean = prefs.getBoolean(KEY_QUIET_HOURS_ENABLED, false)
     fun setQuietHoursEnabled(value: Boolean) =
         prefs.edit().putBoolean(KEY_QUIET_HOURS_ENABLED, value).apply()
@@ -239,6 +242,7 @@ class SettingsStore(context: Context, private val secrets: SecretStore) {
         private const val KEY_NOTIFICATIONS = "notifications_enabled"
         private const val KEY_NOTIFY_ONLY_IMPORTANT = "notify_only_important"
         private const val KEY_NOTIFICATIONS_GROUPED = "notifications_grouped"
+        private const val KEY_SAVE_SENT_COPY = "save_sent_copy"
         private const val KEY_QUIET_HOURS_ENABLED = "quiet_hours_enabled"
         private const val KEY_QUIET_START_MINUTES = "quiet_start_minutes"
         private const val KEY_QUIET_END_MINUTES = "quiet_end_minutes"

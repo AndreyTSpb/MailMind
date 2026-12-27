@@ -23,6 +23,8 @@ import ru.mailmind.app.mail.MailService
 import ru.mailmind.app.mail.MessageIds
 import ru.mailmind.app.mail.TextProcessing
 import ru.mailmind.app.model.FolderRole
+import ru.mailmind.app.model.MailProvider
+import java.io.File
 import javax.mail.Flags
 
 data class SyncOutcome(
@@ -53,6 +55,12 @@ data class DraftSaveResult(
     val folder: String,
 )
 
+data class DownloadedAttachment(
+    val name: String,
+    val mimeType: String,
+    val file: File,
+)
+
 class MailRepository(
     private val folderDao: FolderDao,
     private val messageDao: MessageDao,
@@ -60,6 +68,7 @@ class MailRepository(
     private val accountRepository: AccountRepository,
     private val settings: SettingsStore,
     private val mailService: MailService,
+    private val appFilesDir: File,
 ) {
     private val syncMutex = Mutex()
 
@@ -75,6 +84,45 @@ class MailRepository(
         messageDao.observeMessages(accountId, folder, category, query.lowercase(), limit)
 
     fun observeMessage(id: Long): Flow<MessageEntity?> = messageDao.observeById(id)
+
+    suspend fun downloadAttachment(
+        accountId: Long,
+        messageId: Long,
+        index: Int,
+    ): Result<DownloadedAttachment> {
+        val message = messageDao.getById(messageId)
+            ?.takeIf { it.accountId == accountId }
+            ?: return Result.failure(MailException("Письмо не найдено в локальной базе."))
+        return mailResult(accountId) { account, password ->
+            val content = mailService.downloadAttachment(
+                connection = account.toConnection(),
+                password = password,
+                folderName = message.folder,
+                uid = message.uid,
+                index = index,
+            )
+            val dir = File(appFilesDir, "attachments").apply { mkdirs() }
+            val safeName = content.name.replace(Regex("[\\\\/:*?\"<>|\\p{Cntrl}]"), "_")
+                .trim().take(120).ifBlank { "attachment" }
+            val file = File(dir, "mail_${message.id}_${index}_$safeName")
+            file.writeBytes(content.bytes)
+            DownloadedAttachment(name = content.name, mimeType = content.mimeType, file = file)
+        }
+    }
+
+    suspend fun loadHtmlMessage(accountId: Long, messageId: Long): Result<String?> {
+        val message = messageDao.getById(messageId)
+            ?.takeIf { it.accountId == accountId }
+            ?: return Result.failure(MailException("Письмо не найдено в локальной базе."))
+        return mailResult(accountId) { account, password ->
+            mailService.fetchHtmlMessage(
+                connection = account.toConnection(),
+                password = password,
+                folderName = message.folder,
+                uid = message.uid,
+            )
+        }
+    }
 
     suspend fun getMessage(id: Long): MessageEntity? = messageDao.getById(id)
 
@@ -590,15 +638,37 @@ class MailRepository(
         subject: String,
         body: String,
         inReplyTo: String?,
+        cc: String = "",
+        bcc: String = "",
     ): Result<Unit> = mailResult(accountId) { account, password ->
-        mailService.sendMessage(
+        val messageId = mailService.sendMessage(
             connection = account.toConnection(),
             password = password,
             to = to,
+            cc = cc,
+            bcc = bcc,
             subject = subject,
             body = body,
             inReplyTo = inReplyTo,
         )
+        if (settings.saveSentCopy() && account.providerEnum != MailProvider.GMAIL) {
+            val sent = folderDao.getByRole(accountId, FolderRole.SENT.key)
+            if (sent != null) {
+                runCatching {
+                    mailService.appendSentCopy(
+                        connection = account.toConnection(),
+                        password = password,
+                        folderName = sent.name,
+                        to = to,
+                        cc = cc,
+                        subject = subject,
+                        body = body,
+                        inReplyTo = inReplyTo,
+                        messageId = messageId,
+                    )
+                }
+            }
+        }
     }
 
     /**
@@ -613,6 +683,7 @@ class MailRepository(
         subject: String,
         body: String,
         inReplyTo: String?,
+        cc: String = "",
     ): Result<DraftSaveResult> = mailResult(accountId) { account, password ->
         val existingRow = existingDraftId
             ?.let { messageDao.getById(it) }
@@ -632,6 +703,7 @@ class MailRepository(
             oldUid = existing?.uid,
             messageId = messageId,
             to = to,
+            cc = cc,
             subject = subject,
             body = body,
             inReplyTo = inReplyTo,
@@ -654,7 +726,7 @@ class MailRepository(
             fromName = account.displayName,
             fromAddress = account.email,
             to = cleanTo,
-            cc = "",
+            cc = cc.trim(),
             subject = cleanSubject,
             snippet = snippet,
             bodyText = body,

@@ -14,8 +14,8 @@ android {
         applicationId = "ru.mailmind.app"
         minSdk = 26
         targetSdk = 34
-        versionCode = 15
-        versionName = "0.10.0"
+        versionCode = 17
+        versionName = "0.12.0"
         vectorDrawables { useSupportLibrary = true }
     }
 

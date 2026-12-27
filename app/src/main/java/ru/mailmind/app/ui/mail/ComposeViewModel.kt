@@ -26,6 +26,9 @@ import java.util.UUID
 class ComposeViewModel(
     private val container: AppContainer,
     initialTo: String,
+    initialCc: String = "",
+    initialBcc: String = "",
+    initialBody: String = "",
     initialSubject: String,
     inReplyTo: String?,
     initialDraftId: Long? = null,
@@ -35,8 +38,10 @@ class ComposeViewModel(
     private val accountOverride = MutableStateFlow<Long?>(null)
 
     val to = MutableStateFlow(initialTo)
+    val cc = MutableStateFlow(initialCc)
+    val bcc = MutableStateFlow(initialBcc)
     val subject = MutableStateFlow(initialSubject)
-    val body = MutableStateFlow("")
+    val body = MutableStateFlow(initialBody)
     val sending = MutableStateFlow(false)
     val error = MutableStateFlow<String?>(null)
     val sent = MutableStateFlow(false)
@@ -92,6 +97,18 @@ class ComposeViewModel(
         markChanged()
     }
 
+    fun updateCc(value: String) {
+        if (cc.value == value) return
+        cc.value = value
+        markChanged()
+    }
+
+    fun updateBcc(value: String) {
+        if (bcc.value == value) return
+        bcc.value = value
+        markChanged()
+    }
+
     fun updateBody(value: String) {
         if (body.value == value) return
         body.value = value
@@ -118,6 +135,8 @@ class ComposeViewModel(
         replying.value = originMessageId != null
         accountOverride.value = draft.accountId
         to.value = draft.to
+        cc.value = draft.cc
+        bcc.value = ""
         subject.value = draft.subject
         body.value = draft.bodyText
         editVersion = 0
@@ -127,7 +146,8 @@ class ComposeViewModel(
     }
 
     private fun hasContent(): Boolean =
-        to.value.isNotBlank() || subject.value.isNotBlank() || body.value.isNotBlank()
+        to.value.isNotBlank() || cc.value.isNotBlank() || bcc.value.isNotBlank() ||
+            subject.value.isNotBlank() || body.value.isNotBlank()
 
     fun saveDraft() {
         viewModelScope.launch { persistDraft(manual = true, deleteEmpty = true) }
@@ -165,6 +185,7 @@ class ComposeViewModel(
                 existingDraftId = draftId,
                 messageId = messageId,
                 to = to.value,
+                cc = cc.value,
                 subject = subject.value,
                 body = body.value,
                 inReplyTo = originMessageId,
@@ -242,6 +263,14 @@ class ComposeViewModel(
             error.value = "Проверьте адреса получателей."
             return
         }
+        if (cc.value.isNotBlank() && !Validation.areValidRecipients(cc.value)) {
+            error.value = "Проверьте адреса копии (Cc)."
+            return
+        }
+        if (bcc.value.isNotBlank() && !Validation.areValidRecipients(bcc.value)) {
+            error.value = "Проверьте адреса скрытой копии (Bcc)."
+            return
+        }
         sending.value = true
         error.value = null
         viewModelScope.launch {
@@ -255,6 +284,8 @@ class ComposeViewModel(
                     val result = mailRepository.sendMessage(
                         accountId = accountId,
                         to = recipients,
+                        cc = cc.value.trim(),
+                        bcc = bcc.value.trim(),
                         subject = subject.value.trim(),
                         body = body.value,
                         inReplyTo = originMessageId,

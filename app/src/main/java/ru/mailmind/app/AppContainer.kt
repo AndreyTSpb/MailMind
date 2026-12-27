@@ -31,6 +31,7 @@ class AppContainer(context: Context) {
         accountRepository = accountRepository,
         settings = settingsStore,
         mailService = mailService,
+        appFilesDir = appContext.filesDir,
     )
     val aiClient: AiClient = AiClient()
     val aiClassifier: AiClassifier = AiClassifier(aiClient)

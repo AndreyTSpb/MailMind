@@ -2,6 +2,14 @@
 
 package ru.mailmind.app.ui.mail
 
+import android.content.ActivityNotFoundException
+import android.content.Context
+import android.content.Intent
+import android.net.Uri
+import android.graphics.Color as AndroidColor
+import android.webkit.WebResourceRequest
+import android.webkit.WebView
+import android.webkit.WebViewClient
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -9,6 +17,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -25,6 +34,7 @@ import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -44,15 +54,22 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
+import androidx.core.content.FileProvider
+import kotlinx.coroutines.launch
+import ru.mailmind.app.repository.DownloadedAttachment
+import ru.mailmind.app.mail.HtmlEmailDocument
 import ru.mailmind.app.AppContainer
 import ru.mailmind.app.data.MessageEntity
 import ru.mailmind.app.model.MailCategory
@@ -70,6 +87,8 @@ fun MessageScreen(
     messageId: Long,
     onBack: () -> Unit,
     onReply: (to: String, subject: String, inReplyTo: String) -> Unit,
+    onReplyAll: (to: String, cc: String, subject: String, inReplyTo: String) -> Unit,
+    onForward: (subject: String, body: String) -> Unit,
 ) {
     val viewModel: MessageViewModel = viewModel(
         key = "message-$messageId",
@@ -78,9 +97,16 @@ fun MessageScreen(
     val message by viewModel.message.collectAsStateWithLifecycle()
     val folders by viewModel.folders.collectAsStateWithLifecycle()
     val busy by viewModel.busy.collectAsStateWithLifecycle()
+    val ownEmail by viewModel.ownEmail.collectAsStateWithLifecycle()
+    val htmlContent by viewModel.htmlContent.collectAsStateWithLifecycle()
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
     val snackbarHostState = remember { SnackbarHostState() }
     var showMoveSheet by remember { mutableStateOf(false) }
     var showDeleteDialog by remember { mutableStateOf(false) }
+    var downloadingAttachment by remember { mutableStateOf<Int?>(null) }
+    var downloadedAttachments by remember { mutableStateOf<Map<Int, DownloadedAttachment>>(emptyMap()) }
+    var showRemoteImages by remember { mutableStateOf(false) }
 
     LaunchedEffect(Unit) {
         viewModel.events.collect { event ->
@@ -207,11 +233,87 @@ fun MessageScreen(
                         )
                     }
                     HorizontalDivider()
-                    SelectionContainer {
-                        Text(
-                            text = current.bodyText.ifBlank { "(Текст письма пуст)" },
-                            style = MaterialTheme.typography.bodyLarge,
+                    val html = htmlContent
+                    if (html.isNullOrBlank()) {
+                        SelectionContainer {
+                            Text(
+                                text = current.bodyText.ifBlank { "(Текст письма пуст)" },
+                                style = MaterialTheme.typography.bodyLarge,
+                            )
+                        }
+                    } else {
+                        if (!showRemoteImages) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Text(
+                                    text = "Внешние изображения заблокированы. " +
+                                        "Отправитель узнает, что письмо открыли, если их загрузить.",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.weight(1f),
+                                )
+                                TextButton(onClick = { showRemoteImages = true }) {
+                                    Text("Показать картинки")
+                                }
+                            }
+                        }
+                        val preparedHtml = remember(html, showRemoteImages) {
+                            HtmlEmailDocument.prepare(html, allowRemoteImages = showRemoteImages)
+                        }
+                        AndroidView(
+                            modifier = Modifier.fillMaxWidth().height(460.dp),
+                            factory = { viewContext ->
+                                WebView(viewContext).apply {
+                                    setBackgroundColor(AndroidColor.WHITE)
+                                    settings.javaScriptEnabled = false
+                                    settings.allowFileAccess = false
+                                    settings.allowContentAccess = false
+                                    settings.domStorageEnabled = false
+                                    settings.loadsImagesAutomatically = true
+                                    webViewClient = object : WebViewClient() {
+                                        override fun shouldOverrideUrlLoading(
+                                            view: WebView?,
+                                            request: WebResourceRequest?,
+                                        ): Boolean {
+                                            val url = request?.url?.toString().orEmpty()
+                                            if (url.startsWith("http://") ||
+                                                url.startsWith("https://") ||
+                                                url.startsWith("mailto:")
+                                            ) {
+                                                runCatching {
+                                                    viewContext.startActivity(
+                                                        Intent(Intent.ACTION_VIEW, Uri.parse(url))
+                                                            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
+                                                    )
+                                                }
+                                            }
+                                            return true
+                                        }
+                                    }
+                                }
+                            },
+                            update = { webView ->
+                                if (webView.tag != preparedHtml) {
+                                    webView.tag = preparedHtml
+                                    webView.loadDataWithBaseURL(
+                                        null,
+                                        preparedHtml,
+                                        "text/html",
+                                        "utf-8",
+                                        null,
+                                    )
+                                }
+                            },
                         )
+                        if (showRemoteImages) {
+                            Text(
+                                text = "Внешние изображения загружены. Ссылки открываются только по нажатию.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
                     }
                     if (current.attachmentNames.isNotEmpty()) {
                         HorizontalDivider()
@@ -219,14 +321,73 @@ fun MessageScreen(
                             text = "Вложения",
                             style = MaterialTheme.typography.titleSmall,
                         )
-                        current.attachmentNames.forEach { name ->
-                            Text(
-                                text = "• $name",
-                                style = MaterialTheme.typography.bodyMedium,
-                            )
+                        current.attachmentNames.forEachIndexed { index, name ->
+                            val downloaded = downloadedAttachments[index]
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Text(
+                                    text = name,
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    modifier = Modifier.weight(1f),
+                                    maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                                when {
+                                    downloadingAttachment == index -> CircularProgressIndicator(
+                                        modifier = Modifier.size(18.dp),
+                                        strokeWidth = 2.dp,
+                                    )
+                                    downloaded != null -> {
+                                        TextButton(onClick = {
+                                            if (!openAttachment(context, downloaded)) {
+                                                scope.launch {
+                                                    snackbarHostState.showSnackbar(
+                                                        "Нет приложения для открытия этого файла.",
+                                                    )
+                                                }
+                                            }
+                                        }) {
+                                            Text("Открыть")
+                                        }
+                                        TextButton(onClick = {
+                                            if (!shareAttachment(context, downloaded)) {
+                                                scope.launch {
+                                                    snackbarHostState.showSnackbar(
+                                                        "Нет приложения для отправки этого файла.",
+                                                    )
+                                                }
+                                            }
+                                        }) {
+                                            Text("Поделиться")
+                                        }
+                                    }
+                                    else -> TextButton(
+                                        onClick = {
+                                            if (downloadingAttachment != null) return@TextButton
+                                            downloadingAttachment = index
+                                            scope.launch {
+                                                val result = viewModel.downloadAttachment(index)
+                                                downloadingAttachment = null
+                                                result.onSuccess { attachment ->
+                                                    downloadedAttachments = downloadedAttachments + (index to attachment)
+                                                }.onFailure { error ->
+                                                    snackbarHostState.showSnackbar(
+                                                        error.message ?: "Не удалось скачать вложение.",
+                                                    )
+                                                }
+                                            }
+                                        },
+                                    ) {
+                                        Text("Скачать")
+                                    }
+                                }
+                            }
                         }
                         Text(
-                            text = "В этой версии вложения показаны списком; скачивание появится позже.",
+                            text = "Файлы скачиваются только по нажатию и сохраняются в личной папке " +
+                                "приложения. Размер одного вложения — до 25 МБ.",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
@@ -259,6 +420,34 @@ fun MessageScreen(
                             modifier = Modifier.weight(1f),
                         ) {
                             Text("Переместить")
+                        }
+                    }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        OutlinedButton(
+                            onClick = {
+                                onReplyAll(
+                                    current.fromAddress,
+                                    replyAllCc(current, ownEmail),
+                                    replySubject(current.subject),
+                                    current.messageId,
+                                )
+                            },
+                            enabled = !busy && current.fromAddress.isNotBlank(),
+                            modifier = Modifier.weight(1f),
+                        ) {
+                            Text("Ответить всем")
+                        }
+                        OutlinedButton(
+                            onClick = {
+                                onForward(forwardSubject(current.subject), forwardBody(current))
+                            },
+                            enabled = !busy,
+                            modifier = Modifier.weight(1f),
+                        ) {
+                            Text("Переслать")
                         }
                     }
                 }
@@ -394,4 +583,62 @@ private fun replySubject(subject: String): String {
     } else {
         "Re: $trimmed"
     }
+}
+
+private fun replyAllCc(message: MessageEntity, ownEmail: String?): String {
+    val excluded = setOf(message.fromAddress.trim().lowercase(), ownEmail.orEmpty().trim().lowercase())
+        .filter { it.isNotEmpty() }
+        .toSet()
+    val seen = mutableSetOf<String>()
+    return (message.to.split(',', ';') + message.cc.split(',', ';'))
+        .map { it.trim() }
+        .filter { it.isNotEmpty() }
+        .filter { raw ->
+            val lower = raw.lowercase()
+            val address = lower.substringAfterLast('<').trimEnd('>').trim().ifBlank { lower }
+            address !in excluded && seen.add(address)
+        }
+        .joinToString(", ")
+}
+
+private fun forwardSubject(subject: String): String {
+    val trimmed = subject.trim()
+    if (trimmed.isEmpty()) return "Fwd:"
+    val lower = trimmed.lowercase()
+    return if (lower.startsWith("fwd:") || lower.startsWith("fw:")) trimmed else "Fwd: $trimmed"
+}
+
+private fun forwardBody(message: MessageEntity): String = buildString {
+    append("\n\n---------- Пересланное письмо ----------\n")
+    append("От: ").append(messageSenderLabel(message)).append(" <").append(message.fromAddress).append(">\n")
+    append("Дата: ").append(formatFullDate(message.receivedAt)).append("\n")
+    if (message.to.isNotBlank()) append("Кому: ").append(message.to).append("\n")
+    append("Тема: ").append(message.subject.ifBlank { "(без темы)" }).append("\n\n")
+    append(message.bodyText)
+}
+
+private fun attachmentUri(context: Context, attachment: DownloadedAttachment): Uri =
+    FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", attachment.file)
+
+private fun openAttachment(context: Context, attachment: DownloadedAttachment): Boolean = try {
+    val intent = Intent(Intent.ACTION_VIEW)
+        .setDataAndType(attachmentUri(context, attachment), attachment.mimeType)
+        .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
+    context.startActivity(Intent.createChooser(intent, "Открыть вложение"))
+    true
+} catch (_: ActivityNotFoundException) {
+    false
+} catch (_: Exception) {
+    false
+}
+
+private fun shareAttachment(context: Context, attachment: DownloadedAttachment): Boolean = try {
+    val intent = Intent(Intent.ACTION_SEND)
+        .setType(attachment.mimeType)
+        .putExtra(Intent.EXTRA_STREAM, attachmentUri(context, attachment))
+        .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
+    context.startActivity(Intent.createChooser(intent, "Поделиться вложением"))
+    true
+} catch (_: Exception) {
+    false
 }

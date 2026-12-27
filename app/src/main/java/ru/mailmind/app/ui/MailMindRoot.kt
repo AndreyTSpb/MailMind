@@ -50,6 +50,7 @@ import ru.mailmind.app.ui.accounts.AddAccountViewModel
 import ru.mailmind.app.ui.agent.AgentScreen
 import ru.mailmind.app.ui.agent.AgentViewModel
 import ru.mailmind.app.ui.mail.ComposeScreen
+import ru.mailmind.app.ui.mail.ComposePrefills
 import ru.mailmind.app.ui.mail.ComposeViewModel
 import ru.mailmind.app.ui.mail.MailScreen
 import ru.mailmind.app.ui.mail.MailViewModel
@@ -107,10 +108,22 @@ fun MailMindRoot() {
                             "&inReplyTo=${Uri.encode(inReplyTo)}",
                     )
                 },
+                onReplyAll = { to, cc, subject, inReplyTo ->
+                    navController.navigate(
+                        "compose?to=${Uri.encode(to)}&cc=${Uri.encode(cc)}" +
+                            "&subject=${Uri.encode(subject)}&inReplyTo=${Uri.encode(inReplyTo)}",
+                    )
+                },
+                onForward = { subject, body ->
+                    val token = ComposePrefills.put(body)
+                    navController.navigate(
+                        "compose?subject=${Uri.encode(subject)}&prefill=$token",
+                    )
+                },
             )
         }
         composable(
-            route = "compose?to={to}&subject={subject}&inReplyTo={inReplyTo}",
+            route = "compose?to={to}&subject={subject}&inReplyTo={inReplyTo}&cc={cc}&prefill={prefill}",
             arguments = listOf(
                 navArgument("to") {
                     type = NavType.StringType
@@ -124,11 +137,23 @@ fun MailMindRoot() {
                     type = NavType.StringType
                     defaultValue = ""
                 },
+                navArgument("cc") {
+                    type = NavType.StringType
+                    defaultValue = ""
+                },
+                navArgument("prefill") {
+                    type = NavType.StringType
+                    defaultValue = ""
+                },
             ),
         ) { entry ->
             ComposeScreen(
                 container = container,
                 initialTo = entry.arguments?.getString("to").orEmpty(),
+                initialCc = entry.arguments?.getString("cc").orEmpty(),
+                initialBody = remember(entry) {
+                    ComposePrefills.take(entry.arguments?.getString("prefill").orEmpty()).orEmpty()
+                },
                 initialSubject = entry.arguments?.getString("subject").orEmpty(),
                 inReplyTo = entry.arguments?.getString("inReplyTo").orEmpty(),
                 onBack = { navController.popBackStack() },

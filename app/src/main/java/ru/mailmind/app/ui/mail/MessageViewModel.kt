@@ -21,6 +21,8 @@ import kotlinx.coroutines.launch
 import ru.mailmind.app.AppContainer
 import ru.mailmind.app.data.FolderEntity
 import ru.mailmind.app.data.MessageEntity
+import ru.mailmind.app.mail.MailException
+import ru.mailmind.app.repository.DownloadedAttachment
 
 sealed interface MessageEvent {
     data object Finished : MessageEvent
@@ -29,13 +31,23 @@ sealed interface MessageEvent {
 
 @OptIn(ExperimentalCoroutinesApi::class)
 class MessageViewModel(
-    container: AppContainer,
+    private val container: AppContainer,
     messageId: Long,
 ) : ViewModel() {
     private val mailRepository = container.mailRepository
     private val messageFlow = mailRepository.observeMessage(messageId)
 
     val message: StateFlow<MessageEntity?> = messageFlow
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), null)
+
+    val ownEmail: StateFlow<String?> = messageFlow
+        .map { it?.accountId }
+        .distinctUntilChanged()
+        .flatMapLatest { id ->
+            if (id == null) flowOf(null) else container.accountRepository.observeAccounts().map { accounts ->
+                accounts.firstOrNull { it.id == id }?.email
+            }
+        }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), null)
 
     val folders: StateFlow<List<FolderEntity>> = messageFlow
@@ -47,11 +59,28 @@ class MessageViewModel(
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
 
     val busy = MutableStateFlow(false)
+    val htmlContent = MutableStateFlow<String?>(null)
+
+    suspend fun downloadAttachment(index: Int): Result<DownloadedAttachment> {
+        val current = message.value ?: return Result.failure(MailException("Письмо не загружено."))
+        return mailRepository.downloadAttachment(current.accountId, current.id, index)
+    }
 
     private val _events = MutableSharedFlow<MessageEvent>(extraBufferCapacity = 4)
     val events: SharedFlow<MessageEvent> = _events
 
     init {
+        viewModelScope.launch {
+            try {
+                val current = messageFlow.filterNotNull().first()
+                val result = mailRepository.loadHtmlMessage(current.accountId, current.id)
+                if (result.isSuccess) htmlContent.value = result.getOrNull()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                // HTML необязателен: при ошибке остаётся текстовый режим.
+            }
+        }
         viewModelScope.launch {
             try {
                 val current = messageFlow.filterNotNull().first()

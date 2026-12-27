@@ -615,6 +615,59 @@ class MailServiceIntegrationTest {
         assertEquals(0, service.deleteMessages(connection, PASSWORD, "INBOX", removed))
     }
 
+    @Test
+    fun sendsWithCcAndBccAndAppendsSentCopyWithoutDuplicate() = runBlocking {
+        val messageId = service.sendMessage(
+            connection = connection,
+            password = PASSWORD,
+            to = USER,
+            subject = "Копия письма",
+            body = "Текст с копией",
+            inReplyTo = null,
+            cc = USER,
+            bcc = USER,
+        )
+        assertTrue(messageId.isNotBlank())
+        assertTrue(greenMail.receivedMessages.isNotEmpty())
+
+        service.ensureFolder(connection, PASSWORD, "Sent")
+        val appended = service.appendSentCopy(
+            connection = connection,
+            password = PASSWORD,
+            folderName = "Sent",
+            to = USER,
+            cc = USER,
+            subject = "Копия письма",
+            body = "Текст с копией",
+            inReplyTo = null,
+            messageId = messageId,
+        )
+        assertTrue(appended)
+        val duplicate = service.appendSentCopy(
+            connection = connection,
+            password = PASSWORD,
+            folderName = "Sent",
+            to = USER,
+            cc = USER,
+            subject = "Копия письма",
+            body = "Текст с копией",
+            inReplyTo = null,
+            messageId = messageId,
+        )
+        assertFalse(duplicate)
+        val sent = service.syncFolder(
+            connection = connection,
+            password = PASSWORD,
+            folderName = "Sent",
+            sinceUid = 0,
+            knownUidValidity = null,
+            limit = 40,
+            includeFolders = false,
+        )
+        assertEquals(1, sent.messages.size)
+        assertEquals("Копия письма", sent.messages.single().subject)
+    }
+
     companion object {
         private const val USER = "user@example.com"
         private const val PASSWORD = "app-password"

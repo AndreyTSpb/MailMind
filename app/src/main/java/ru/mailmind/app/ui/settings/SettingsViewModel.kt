@@ -36,6 +36,7 @@ data class SettingsUiState(
     val gigaScope: String = SettingsStore.DEFAULT_GIGA_SCOPE,
     val hasAiKey: Boolean = false,
     val backgroundSync: Boolean = true,
+    val saveSentCopy: Boolean = true,
     val idleSync: Boolean = true,
     val notificationsEnabled: Boolean = true,
     val notifyOnlyImportant: Boolean = false,
@@ -103,6 +104,7 @@ class SettingsViewModel(private val container: AppContainer) : ViewModel() {
                 gigaScope = settings.gigaScope(),
                 hasAiKey = settings.hasAiKey(presetId),
                 backgroundSync = settings.backgroundSync(),
+                saveSentCopy = settings.saveSentCopy(),
                 idleSync = settings.idleSyncEnabled(),
                 notificationsEnabled = settings.notificationsEnabled(),
                 notifyOnlyImportant = settings.notifyOnlyImportant(),
@@ -317,6 +319,11 @@ class SettingsViewModel(private val container: AppContainer) : ViewModel() {
         settings.setBackgroundSync(value)
         container.applyBackgroundSyncSetting(value)
         _ui.update { it.copy(backgroundSync = value) }
+    }
+
+    fun setSaveSentCopy(value: Boolean) {
+        settings.setSaveSentCopy(value)
+        _ui.update { it.copy(saveSentCopy = value) }
     }
 
     fun setIdleSync(value: Boolean) {

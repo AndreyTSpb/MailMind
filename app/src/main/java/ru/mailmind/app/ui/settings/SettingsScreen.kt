@@ -451,6 +451,14 @@ fun SettingsScreen(
                         checked = ui.backgroundSync,
                         onCheckedChange = viewModel::setBackgroundSync,
                     )
+                    LabeledSwitchRow(
+                        title = "Сохранять копию в «Отправленные»",
+                        subtitle = "После отправки сохранять копию письма на сервере. Для Gmail " +
+                            "копия не добавляется — Gmail сохраняет её сам; существующий дубль " +
+                            "по Message-ID не создаётся.",
+                        checked = ui.saveSentCopy,
+                        onCheckedChange = viewModel::setSaveSentCopy,
+                    )
                     if (ui.idleSync) {
                         val pushStatusText = when {
                             !pushStatus.running -> "Служба Push сейчас не запущена."

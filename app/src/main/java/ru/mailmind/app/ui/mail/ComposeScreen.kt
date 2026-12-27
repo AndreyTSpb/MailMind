@@ -52,6 +52,8 @@ import ru.mailmind.app.ui.viewModelFactory
 fun ComposeScreen(
     container: AppContainer,
     initialTo: String,
+    initialCc: String = "",
+    initialBody: String = "",
     initialSubject: String,
     inReplyTo: String,
     onBack: () -> Unit,
@@ -63,6 +65,8 @@ fun ComposeScreen(
             ComposeViewModel(
                 container = container,
                 initialTo = initialTo,
+                initialCc = initialCc,
+                initialBody = initialBody,
                 initialSubject = initialSubject,
                 inReplyTo = inReplyTo.ifBlank { null },
                 initialDraftId = initialDraftId,
@@ -70,6 +74,8 @@ fun ComposeScreen(
         },
     )
     val to by viewModel.to.collectAsStateWithLifecycle()
+    val cc by viewModel.cc.collectAsStateWithLifecycle()
+    val bcc by viewModel.bcc.collectAsStateWithLifecycle()
     val subject by viewModel.subject.collectAsStateWithLifecycle()
     val body by viewModel.body.collectAsStateWithLifecycle()
     val sending by viewModel.sending.collectAsStateWithLifecycle()
@@ -161,6 +167,26 @@ fun ComposeScreen(
                     onValueChange = viewModel::updateTo,
                     label = { Text("Кому") },
                     placeholder = { Text("name@example.com; second@example.com") },
+                    singleLine = true,
+                    enabled = !sending && !generatingReply,
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Email),
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                OutlinedTextField(
+                    value = cc,
+                    onValueChange = viewModel::updateCc,
+                    label = { Text("Копия (Cc)") },
+                    placeholder = { Text("Необязательно") },
+                    singleLine = true,
+                    enabled = !sending && !generatingReply,
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Email),
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                OutlinedTextField(
+                    value = bcc,
+                    onValueChange = viewModel::updateBcc,
+                    label = { Text("Скрытая копия (Bcc)") },
+                    placeholder = { Text("Необязательно") },
                     singleLine = true,
                     enabled = !sending && !generatingReply,
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Email),
