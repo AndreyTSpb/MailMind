@@ -83,6 +83,9 @@ class MailViewModel(private val container: AppContainer) : ViewModel() {
     val clearingFolder = MutableStateFlow<String?>(null)
     val loadingOlder = MutableStateFlow(false)
     val searchingServer = MutableStateFlow(false)
+    val selectionMode = MutableStateFlow(false)
+    val selectedMessageIds = MutableStateFlow<Set<Long>>(emptySet())
+    val batchBusy = MutableStateFlow(false)
     private val _olderExhausted = MutableStateFlow<Set<String>>(emptySet())
     val olderExhausted: StateFlow<Set<String>> = _olderExhausted
     private val _folderSeparator = MutableStateFlow<String?>(null)
@@ -282,6 +285,142 @@ class MailViewModel(private val container: AppContainer) : ViewModel() {
         _pinnedFolders.value = settings.pinnedFolders(accountId)
     }
 
+    fun enterSelectionMode() {
+        if (batchBusy.value || messages.value.isEmpty()) return
+        selectedMessageIds.value = emptySet()
+        selectionMode.value = true
+    }
+
+    fun exitSelectionMode() {
+        if (batchBusy.value) return
+        clearSelectionState()
+    }
+
+    private fun clearSelectionState() {
+        selectionMode.value = false
+        selectedMessageIds.value = emptySet()
+    }
+
+    fun toggleMessageSelection(messageId: Long) {
+        if (!selectionMode.value || batchBusy.value) return
+        val current = selectedMessageIds.value
+        selectedMessageIds.value = if (messageId in current) current - messageId else current + messageId
+    }
+
+    fun toggleSelectAllVisibleMessages() {
+        if (!selectionMode.value || batchBusy.value) return
+        val visible = messages.value.map { it.id }.toSet()
+        selectedMessageIds.value = if (visible.isNotEmpty() && selectedMessageIds.value.containsAll(visible)) {
+            emptySet()
+        } else {
+            visible
+        }
+    }
+
+    fun markSelectedSeen(seen: Boolean) {
+        val accountId = activeAccount.value?.id ?: return
+        val ids = selectedMessageIds.value.toList()
+        if (ids.isEmpty() || batchBusy.value) return
+        batchBusy.value = true
+        viewModelScope.launch {
+            try {
+                mailRepository.setMessagesSeen(accountId, ids, seen)
+                    .onSuccess { updated ->
+                        _events.tryEmit(
+                            if (seen) {
+                                "Отмечено прочитанными: $updated."
+                            } else {
+                                "Отмечено непрочитанными: $updated."
+                            },
+                        )
+                        clearSelectionState()
+                    }
+                    .onFailure { error ->
+                        _events.tryEmit(error.message ?: "Не удалось изменить состояние писем.")
+                    }
+            } finally {
+                batchBusy.value = false
+            }
+        }
+    }
+
+    fun moveSelectedToTrash() {
+        val accountId = activeAccount.value?.id ?: return
+        val ids = selectedMessageIds.value.toList()
+        if (ids.isEmpty() || batchBusy.value) return
+        val currentFolder = selectedFolder.value
+        batchBusy.value = true
+        viewModelScope.launch {
+            try {
+                val trash = container.database.folderDao().getByRole(accountId, FolderRole.TRASH.key)
+                if (trash == null) {
+                    _events.tryEmit("На сервере не найдена папка «Корзина». Удаление отменено.")
+                    return@launch
+                }
+                if (trash.name == currentFolder) {
+                    deleteSelectedPermanentlyInternal(accountId, ids)
+                    return@launch
+                }
+                mailRepository.moveMessages(accountId, ids, trash.name)
+                    .onSuccess { outcome ->
+                        _events.tryEmit("Перемещено в «Корзину»: ${outcome.moved}.")
+                        clearSelectionState()
+                    }
+                    .onFailure { error ->
+                        _events.tryEmit(error.message ?: "Не удалось переместить письма в «Корзину».")
+                    }
+            } finally {
+                batchBusy.value = false
+            }
+        }
+    }
+
+    fun moveSelectedMessages(targetFolder: String) {
+        val accountId = activeAccount.value?.id ?: return
+        val ids = selectedMessageIds.value.toList()
+        if (ids.isEmpty() || batchBusy.value) return
+        batchBusy.value = true
+        viewModelScope.launch {
+            try {
+                mailRepository.moveMessages(accountId, ids, targetFolder)
+                    .onSuccess { outcome ->
+                        _events.tryEmit("Перемещено писем: ${outcome.moved}.")
+                        clearSelectionState()
+                    }
+                    .onFailure { error ->
+                        _events.tryEmit(error.message ?: "Не удалось переместить выбранные письма.")
+                    }
+            } finally {
+                batchBusy.value = false
+            }
+        }
+    }
+
+    fun deleteSelectedPermanently() {
+        val accountId = activeAccount.value?.id ?: return
+        val ids = selectedMessageIds.value.toList()
+        if (ids.isEmpty() || batchBusy.value) return
+        batchBusy.value = true
+        viewModelScope.launch {
+            try {
+                deleteSelectedPermanentlyInternal(accountId, ids)
+            } finally {
+                batchBusy.value = false
+            }
+        }
+    }
+
+    private suspend fun deleteSelectedPermanentlyInternal(accountId: Long, ids: List<Long>) {
+        mailRepository.deleteMessagesPermanently(accountId, ids)
+            .onSuccess { deleted ->
+                _events.tryEmit("Удалено писем: $deleted.")
+                clearSelectionState()
+            }
+            .onFailure { error ->
+                _events.tryEmit(error.message ?: "Не удалось удалить выбранные письма.")
+            }
+    }
+
     /**
      * Удаляет письмо из списка. В обычной папке оно перемещается в «Корзину» с
      * возможностью вернуть; в «Корзине» — удаляется с сервера безвозвратно.
@@ -358,6 +497,7 @@ class MailViewModel(private val container: AppContainer) : ViewModel() {
 
     fun selectFolder(folderName: String) {
         if (selectedFolder.value == folderName) return
+        if (!batchBusy.value) clearSelectionState()
         selectedFolder.value = folderName
         selectedCategory.value = null
         activeAccount.value?.let { startSync(it.id, folderName, includeFolders = false) }
@@ -400,25 +540,30 @@ class MailViewModel(private val container: AppContainer) : ViewModel() {
     }
 
     fun selectCategory(category: MailCategory?) {
+        if (!batchBusy.value) clearSelectionState()
         selectedCategory.value = category
     }
 
     fun onSearchQueryChange(value: String) {
+        if (!batchBusy.value) clearSelectionState()
         searchQuery.value = value
     }
 
     fun toggleSearch() {
+        if (!batchBusy.value) clearSelectionState()
         searchActive.value = !searchActive.value
         if (!searchActive.value) searchQuery.value = ""
     }
 
     fun closeSearch() {
+        if (!batchBusy.value) clearSelectionState()
         searchActive.value = false
         searchQuery.value = ""
     }
 
     fun onAccountSelected(accountId: Long) {
         if (settings.activeAccountId.value == accountId) return
+        if (!batchBusy.value) clearSelectionState()
         settings.setActiveAccountId(accountId)
         selectedFolder.value = MailRepository.INBOX
         selectedCategory.value = null

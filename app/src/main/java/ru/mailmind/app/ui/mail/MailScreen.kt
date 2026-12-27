@@ -3,6 +3,7 @@
 package ru.mailmind.app.ui.mail
 
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.horizontalScroll
@@ -16,6 +17,7 @@ import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -24,8 +26,10 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Edit
@@ -41,6 +45,7 @@ import androidx.compose.material.icons.filled.Send
 import androidx.compose.material.icons.filled.Star
 import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.Checkbox
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.DrawerValue
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -136,12 +141,17 @@ fun MailScreen(
     val loadingOlder by viewModel.loadingOlder.collectAsStateWithLifecycle()
     val searchingServer by viewModel.searchingServer.collectAsStateWithLifecycle()
     val olderExhausted by viewModel.olderExhausted.collectAsStateWithLifecycle()
+    val selectionMode by viewModel.selectionMode.collectAsStateWithLifecycle()
+    val selectedMessageIds by viewModel.selectedMessageIds.collectAsStateWithLifecycle()
+    val batchBusy by viewModel.batchBusy.collectAsStateWithLifecycle()
 
     val drawerState = rememberDrawerState(DrawerValue.Closed)
     val scope = rememberCoroutineScope()
     val snackbarHostState = remember { SnackbarHostState() }
     var messageToDeletePermanently by remember { mutableStateOf<MessageEntity?>(null) }
     var folderToClear by remember { mutableStateOf<String?>(null) }
+    var showBatchMoveDialog by remember { mutableStateOf(false) }
+    var showBatchDeleteDialog by remember { mutableStateOf(false) }
 
     LaunchedEffect(Unit) {
         viewModel.events.collect { snackbarHostState.showSnackbar(it) }
@@ -208,53 +218,91 @@ fun MailScreen(
             topBar = {
                 TopAppBar(
                     navigationIcon = {
-                        IconButton(onClick = { scope.launch { drawerState.open() } }) {
-                            Icon(Icons.Filled.Menu, contentDescription = "Меню и папки")
+                        if (selectionMode) {
+                            IconButton(
+                                onClick = viewModel::exitSelectionMode,
+                                enabled = !batchBusy,
+                            ) {
+                                Icon(Icons.Filled.Close, contentDescription = "Отменить выбор")
+                            }
+                        } else {
+                            IconButton(onClick = { scope.launch { drawerState.open() } }) {
+                                Icon(Icons.Filled.Menu, contentDescription = "Меню и папки")
+                            }
                         }
                     },
                     title = {
-                        Column {
+                        if (selectionMode) {
                             Text(
-                                text = title,
+                                text = "Выбрано: ${selectedMessageIds.size}",
                                 style = MaterialTheme.typography.titleMedium,
                                 fontWeight = FontWeight.SemiBold,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis,
                             )
-                            if (account != null) {
+                        } else {
+                            Column {
                                 Text(
-                                    text = account?.email.orEmpty(),
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    text = title,
+                                    style = MaterialTheme.typography.titleMedium,
+                                    fontWeight = FontWeight.SemiBold,
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis,
                                 )
+                                if (account != null) {
+                                    Text(
+                                        text = account?.email.orEmpty(),
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                }
                             }
                         }
                     },
                     actions = {
-                        IconButton(onClick = viewModel::toggleSearch) {
-                            Icon(
-                                imageVector = if (searchActive) Icons.Filled.Close else Icons.Filled.Search,
-                                contentDescription = if (searchActive) "Закрыть поиск" else "Поиск",
-                            )
-                        }
-                        IconButton(onClick = viewModel::refresh, enabled = !syncing) {
-                            if (syncing) {
-                                CircularProgressIndicator(
-                                    modifier = Modifier.size(20.dp),
-                                    strokeWidth = 2.dp,
+                        if (selectionMode) {
+                            val allSelected = messages.isNotEmpty() &&
+                                selectedMessageIds.containsAll(messages.map { it.id })
+                            TextButton(
+                                onClick = viewModel::toggleSelectAllVisibleMessages,
+                                enabled = messages.isNotEmpty() && !batchBusy,
+                            ) {
+                                Text(if (allSelected) "Снять все" else "Выбрать все")
+                            }
+                        } else {
+                            IconButton(
+                                onClick = viewModel::enterSelectionMode,
+                                enabled = messages.isNotEmpty(),
+                            ) {
+                                Icon(Icons.Filled.Check, contentDescription = "Выбрать письма")
+                            }
+                            IconButton(onClick = viewModel::toggleSearch) {
+                                Icon(
+                                    imageVector = if (searchActive) Icons.Filled.Close else Icons.Filled.Search,
+                                    contentDescription = if (searchActive) "Закрыть поиск" else "Поиск",
                                 )
-                            } else {
-                                Icon(Icons.Filled.Refresh, contentDescription = "Синхронизировать")
+                            }
+                            IconButton(onClick = viewModel::refresh, enabled = !syncing) {
+                                if (syncing) {
+                                    CircularProgressIndicator(
+                                        modifier = Modifier.size(20.dp),
+                                        strokeWidth = 2.dp,
+                                    )
+                                } else {
+                                    Icon(Icons.Filled.Refresh, contentDescription = "Синхронизировать")
+                                }
                             }
                         }
                     },
                 )
             },
             floatingActionButton = {
-                FloatingActionButton(onClick = onCompose) {
-                    Icon(Icons.Filled.Edit, contentDescription = "Написать письмо")
+                if (!selectionMode) {
+                    FloatingActionButton(onClick = onCompose) {
+                        Icon(Icons.Filled.Edit, contentDescription = "Написать письмо")
+                    }
                 }
             },
             snackbarHost = { SnackbarHost(snackbarHostState) },
@@ -273,7 +321,7 @@ fun MailScreen(
                         modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
                     )
                 }
-                if (searchActive) {
+                if (searchActive && !selectionMode) {
                     OutlinedTextField(
                         value = searchQuery,
                         onValueChange = viewModel::onSearchQueryChange,
@@ -360,7 +408,12 @@ fun MailScreen(
                     }
                 }
                 if (messages.isEmpty()) {
-                    Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .weight(1f),
+                        contentAlignment = Alignment.Center,
+                    ) {
                         EmptyState(
                             title = when {
                                 searchQuery.isNotBlank() -> "Ничего не найдено"
@@ -391,26 +444,41 @@ fun MailScreen(
                     }
                 } else {
                     LazyColumn(
-                        modifier = Modifier.fillMaxSize(),
-                        contentPadding = PaddingValues(bottom = 96.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .weight(1f),
+                        contentPadding = PaddingValues(bottom = if (selectionMode) 16.dp else 96.dp),
                     ) {
                         items(messages, key = { it.id }) { message ->
-                            SwipeableMessageRow(
-                                message = message,
-                                isTrashFolder = isTrashFolder,
-                                onClick = {
-                                    if (isDraftFolder) onEditDraft(message.id)
-                                    else onOpenMessage(message.id)
-                                },
-                                onSwipeDelete = {
-                                    if (isTrashFolder) {
-                                        messageToDeletePermanently = message
-                                        false
-                                    } else {
-                                        viewModel.deleteFromList(message.id)?.await() ?: false
-                                    }
-                                },
-                            )
+                            if (selectionMode) {
+                                MessageRow(
+                                    message = message,
+                                    onClick = { viewModel.toggleMessageSelection(message.id) },
+                                    selectionControl = {
+                                        Checkbox(
+                                            checked = message.id in selectedMessageIds,
+                                            onCheckedChange = null,
+                                        )
+                                    },
+                                )
+                            } else {
+                                SwipeableMessageRow(
+                                    message = message,
+                                    isTrashFolder = isTrashFolder,
+                                    onClick = {
+                                        if (isDraftFolder) onEditDraft(message.id)
+                                        else onOpenMessage(message.id)
+                                    },
+                                    onSwipeDelete = {
+                                        if (isTrashFolder) {
+                                            messageToDeletePermanently = message
+                                            false
+                                        } else {
+                                            viewModel.deleteFromList(message.id)?.await() ?: false
+                                        }
+                                    },
+                                )
+                            }
                             HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
                         }
                         if (canLoadOlder) {
@@ -445,6 +513,20 @@ fun MailScreen(
                             }
                         }
                     }
+                }
+                if (selectionMode) {
+                    BatchSelectionBar(
+                        enabled = selectedMessageIds.isNotEmpty() && !batchBusy,
+                        busy = batchBusy,
+                        isTrashFolder = isTrashFolder,
+                        onMarkSeen = { viewModel.markSelectedSeen(true) },
+                        onMarkUnseen = { viewModel.markSelectedSeen(false) },
+                        onMove = { showBatchMoveDialog = true },
+                        onDelete = {
+                            if (isTrashFolder) showBatchDeleteDialog = true
+                            else viewModel.moveSelectedToTrash()
+                        },
+                    )
                 }
             }
         }
@@ -506,6 +588,98 @@ fun MailScreen(
             },
             dismissButton = {
                 TextButton(onClick = { folderToClear = null }, enabled = !inProgress) {
+                    Text("Отмена")
+                }
+            },
+        )
+    }
+
+    if (showBatchMoveDialog) {
+        val movableRows = folderRows.filter { row ->
+            row.folder.name != selectedFolder && (
+                row.folder.roleEnum == FolderRole.CUSTOM ||
+                    row.folder.roleEnum == FolderRole.ARCHIVE ||
+                    row.folder.roleEnum == FolderRole.INBOX
+                )
+        }
+        AlertDialog(
+            onDismissRequest = { if (!batchBusy) showBatchMoveDialog = false },
+            title = { Text("Переместить выбранные письма") },
+            text = {
+                if (movableRows.isEmpty()) {
+                    Text("Других подходящих папок нет.")
+                } else {
+                    Column(
+                        modifier = Modifier
+                            .heightIn(max = 420.dp)
+                            .verticalScroll(rememberScrollState()),
+                    ) {
+                        movableRows.forEach { row ->
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clickable(enabled = !batchBusy) {
+                                        showBatchMoveDialog = false
+                                        viewModel.moveSelectedMessages(row.folder.name)
+                                    }
+                                    .padding(vertical = 10.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Text(
+                                    text = row.pathLabel,
+                                    modifier = Modifier.weight(1f),
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                                if (row.unreadTotal > 0) {
+                                    Text(
+                                        text = row.unreadTotal.toString(),
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.primary,
+                                    )
+                                }
+                            }
+                            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = { if (!batchBusy) showBatchMoveDialog = false },
+                ) {
+                    Text("Отмена")
+                }
+            },
+        )
+    }
+
+    if (showBatchDeleteDialog) {
+        AlertDialog(
+            onDismissRequest = { if (!batchBusy) showBatchDeleteDialog = false },
+            title = { Text("Удалить выбранные письма навсегда?") },
+            text = {
+                Text(
+                    "Выбрано писем: ${selectedMessageIds.size}. Они будут удалены с сервера " +
+                        "без возможности восстановления. Это действие нельзя отменить.",
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        showBatchDeleteDialog = false
+                        viewModel.deleteSelectedPermanently()
+                    },
+                    enabled = !batchBusy,
+                ) {
+                    Text("Удалить", color = MaterialTheme.colorScheme.error)
+                }
+            },
+            dismissButton = {
+                TextButton(
+                    onClick = { if (!batchBusy) showBatchDeleteDialog = false },
+                ) {
                     Text("Отмена")
                 }
             },
@@ -778,6 +952,51 @@ private fun FolderDrawerItem(
 }
 
 @Composable
+private fun BatchSelectionBar(
+    enabled: Boolean,
+    busy: Boolean,
+    isTrashFolder: Boolean,
+    onMarkSeen: () -> Unit,
+    onMarkUnseen: () -> Unit,
+    onMove: () -> Unit,
+    onDelete: () -> Unit,
+) {
+    Surface(
+        tonalElevation = 3.dp,
+        shadowElevation = 4.dp,
+    ) {
+        Column(modifier = Modifier.fillMaxWidth()) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState())
+                    .padding(horizontal = 4.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                TextButton(onClick = onMarkSeen, enabled = enabled) {
+                    Text("Прочитано")
+                }
+                TextButton(onClick = onMarkUnseen, enabled = enabled) {
+                    Text("Непрочитано")
+                }
+                TextButton(onClick = onMove, enabled = enabled) {
+                    Text("Переместить")
+                }
+                TextButton(onClick = onDelete, enabled = enabled) {
+                    Text(
+                        text = if (isTrashFolder) "Удалить навсегда" else "В корзину",
+                        color = MaterialTheme.colorScheme.error,
+                    )
+                }
+            }
+            if (busy) {
+                LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+            }
+        }
+    }
+}
+
+@Composable
 private fun CategoryChips(
     selected: MailCategory?,
     counts: Map<MailCategory, Int>,
@@ -907,7 +1126,11 @@ private fun SwipeableMessageRow(
 private const val FULL_SWIPE_FRACTION = 0.75f
 
 @Composable
-private fun MessageRow(message: MessageEntity, onClick: () -> Unit) {
+private fun MessageRow(
+    message: MessageEntity,
+    onClick: () -> Unit,
+    selectionControl: (@Composable () -> Unit)? = null,
+) {
     val unread = !message.isSeen
     val category = message.categoryEnum
     Row(
@@ -925,13 +1148,17 @@ private fun MessageRow(message: MessageEntity, onClick: () -> Unit) {
             .padding(horizontal = 16.dp, vertical = 12.dp),
         horizontalArrangement = Arrangement.spacedBy(10.dp),
     ) {
-        Box(
-            modifier = Modifier
-                .padding(top = 6.dp)
-                .size(8.dp)
-                .clip(CircleShape)
-                .background(if (unread) MaterialTheme.colorScheme.primary else Color.Transparent),
-        )
+        if (selectionControl != null) {
+            selectionControl()
+        } else {
+            Box(
+                modifier = Modifier
+                    .padding(top = 6.dp)
+                    .size(8.dp)
+                    .clip(CircleShape)
+                    .background(if (unread) MaterialTheme.colorScheme.primary else Color.Transparent),
+            )
+        }
         Column(
             modifier = Modifier.weight(1f),
             verticalArrangement = Arrangement.spacedBy(3.dp),

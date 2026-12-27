@@ -239,13 +239,20 @@ class AgentRepository(
         }
 
         var moved = 0
+        val movedIds = mutableListOf<Long>()
         var error: String? = null
         val yandex = account.providerEnum == MailProvider.YANDEX
         for ((index, entry) in targets.entries.withIndex()) {
             val (target, ids) = entry
             val moveResult = mailRepository.moveMessages(account.id, ids, target)
             if (moveResult.isSuccess) {
-                moved += moveResult.getOrThrow().moved
+                val batchOutcome = moveResult.getOrThrow()
+                moved += batchOutcome.moved
+                if (batchOutcome.moved > 0) {
+                    movedIds += messageDao.getByIds(ids)
+                        .filter { it.accountId == account.id && it.folder == target }
+                        .map { it.id }
+                }
             } else {
                 error = moveResult.exceptionOrNull()?.message
                     ?: "Не удалось перенести письма в папку «$target»."
@@ -255,7 +262,50 @@ class AgentRepository(
             // соединение сразу после предыдущего.
             if (yandex && index < targets.size - 1) delay(YANDEX_BATCH_PAUSE_MS)
         }
+        if (movedIds.isNotEmpty()) {
+            settings.saveLastAutoSort(account.id, movedIds)
+        }
         return SortOutcome(moved, error)
+    }
+
+    /**
+     * Возвращает во «Входящие» письма последней партии, перенесённой автосортировкой.
+     * Запись очищается только после успешной попытки, чтобы при ошибке можно было повторить.
+     */
+    suspend fun undoLastAutoSort(): AgentResult = mutex.withLock {
+        val accountId = settings.lastAutoSortAccountId()
+        val messageIds = settings.lastAutoSortMessageIds().toList()
+        if (accountId == null || messageIds.isEmpty()) {
+            settings.clearLastAutoSort()
+            return@withLock AgentResult(0, 0, 0, "Нет автосортировки для отмены.")
+        }
+        val account = accountRepository.getAccount(accountId)
+        if (account == null) {
+            settings.clearLastAutoSort()
+            return@withLock AgentResult(0, 0, 0, "Почтовый ящик для отмены автосортировки не найден.")
+        }
+        val result = mailRepository.moveMessages(accountId, messageIds, MailRepository.INBOX)
+        result.fold(
+            onSuccess = { outcome ->
+                settings.clearLastAutoSort()
+                AgentResult(
+                    processed = 0,
+                    moved = outcome.moved,
+                    failed = outcome.missing,
+                    error = null,
+                    usedAi = false,
+                )
+            },
+            onFailure = { failure ->
+                AgentResult(
+                    processed = 0,
+                    moved = 0,
+                    failed = 0,
+                    error = failure.message ?: "Не удалось вернуть письма во «Входящие».",
+                    usedAi = false,
+                )
+            },
+        )
     }
 
     private suspend fun resolveMailMindTargets(

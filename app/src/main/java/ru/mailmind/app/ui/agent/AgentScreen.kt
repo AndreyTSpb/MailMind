@@ -61,6 +61,7 @@ fun AgentScreen(
     val processing by viewModel.processing.collectAsStateWithLifecycle()
     val statusMessage by viewModel.statusMessage.collectAsStateWithLifecycle()
     val errorMessage by viewModel.errorMessage.collectAsStateWithLifecycle()
+    val undoAvailable by viewModel.undoAvailable.collectAsStateWithLifecycle()
     var showAutoSortDialog by remember { mutableStateOf(false) }
     var showSortAllDialog by remember { mutableStateOf(false) }
 
@@ -247,6 +248,22 @@ fun AgentScreen(
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         modifier = Modifier.padding(bottom = 10.dp),
+                    )
+                    OutlinedButton(
+                        onClick = viewModel::undoLastAutoSort,
+                        enabled = !processing && undoAvailable && accountCount > 0,
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(12.dp),
+                    ) {
+                        Text("Вернуть последнюю партию")
+                    }
+                    Text(
+                        text = "Вернёт во «Входящие» письма, которые последняя автосортировка " +
+                            "перенесла в одном ящике. Кнопка недоступна, пока сортировка " +
+                            "не переносила письма; следующая сортировка заменяет запись.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.padding(top = 6.dp, bottom = 10.dp),
                     )
                 }
             }

@@ -490,6 +490,79 @@ class MailRepository(
         )
     }
 
+    /**
+     * Пакетно меняет флаг «прочитано» у выбранных писем и обновляет локальные
+     * флаги и счётчик непрочитанных только для реально изменённых сообщений.
+     */
+    suspend fun setMessagesSeen(
+        accountId: Long,
+        messageIds: List<Long>,
+        seen: Boolean,
+    ): Result<Int> {
+        val messages = messageDao.getByIds(messageIds.distinct()).filter { it.accountId == accountId }
+        if (messages.isEmpty()) return Result.success(0)
+        return mailResult(accountId) { account, password ->
+            var updated = 0
+            for ((folderName, group) in messages.groupBy { it.folder }) {
+                val updatedUids = mailService.setFlags(
+                    connection = account.toConnection(),
+                    password = password,
+                    folderName = folderName,
+                    uids = group.map { it.uid },
+                    flag = Flags.Flag.SEEN,
+                    value = seen,
+                )
+                val changed = group.filter { it.uid in updatedUids && it.isSeen != seen }
+                if (changed.isNotEmpty()) {
+                    messageDao.updateSeen(changed.map { it.id }, seen)
+                    folderDao.adjustUnread(
+                        accountId = accountId,
+                        folder = folderName,
+                        delta = if (seen) -changed.size else changed.size,
+                    )
+                    updated += changed.size
+                }
+            }
+            updated
+        }
+    }
+
+    /**
+     * Безвозвратно удаляет выбранные письма из «Корзины» и их локальные записи.
+     */
+    suspend fun deleteMessagesPermanently(
+        accountId: Long,
+        messageIds: List<Long>,
+    ): Result<Int> {
+        val messages = messageDao.getByIds(messageIds.distinct()).filter { it.accountId == accountId }
+        if (messages.isEmpty()) return Result.success(0)
+        val folders = messages.map { it.folder }.distinct()
+        if (folders.size != 1) {
+            return Result.failure(MailException("Выбранные письма находятся в разных папках."))
+        }
+        val folderName = folders.single()
+        val folder = folderDao.getFolder(accountId, folderName)
+        if (folder?.roleEnum != FolderRole.TRASH) {
+            return Result.failure(
+                MailException("Безвозвратно удалять можно только письма из «Корзины»."),
+            )
+        }
+        return mailResult(accountId) { account, password ->
+            mailService.deleteMessages(
+                connection = account.toConnection(),
+                password = password,
+                folderName = folderName,
+                uids = messages.map { it.uid },
+            )
+            messageDao.deleteByIds(messages.map { it.id })
+            val unreadDeleted = messages.count { !it.isSeen }
+            if (unreadDeleted > 0) {
+                folderDao.adjustUnread(accountId, folderName, -unreadDeleted)
+            }
+            messages.size
+        }
+    }
+
     suspend fun deleteMessage(accountId: Long, messageId: Long): Result<Unit> {
         val message = messageDao.getById(messageId)
             ?: return Result.failure(MailException("Письмо не найдено."))

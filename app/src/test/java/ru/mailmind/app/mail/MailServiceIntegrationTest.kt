@@ -501,6 +501,120 @@ class MailServiceIntegrationTest {
         assertTrue(none.messages.isEmpty())
     }
 
+    @Test
+    fun setsAndClearsSeenFlagForSeveralMessagesInBatch() = runBlocking {
+        repeat(3) { index ->
+            service.sendMessage(
+                connection = connection,
+                password = PASSWORD,
+                to = USER,
+                subject = "Пакетное письмо ${index + 1}",
+                body = "Текст ${index + 1}",
+                inReplyTo = null,
+            )
+        }
+        val initial = service.syncFolder(
+            connection = connection,
+            password = PASSWORD,
+            folderName = "INBOX",
+            sinceUid = 0,
+            knownUidValidity = null,
+            limit = 40,
+            includeFolders = false,
+        )
+        val uids = initial.messages.map { it.uid }
+        assertEquals(3, uids.size)
+        val batch = uids.take(2)
+
+        val updated = service.setFlags(
+            connection = connection,
+            password = PASSWORD,
+            folderName = "INBOX",
+            uids = batch,
+            flag = Flags.Flag.SEEN,
+            value = true,
+        )
+        assertEquals(batch.toSet(), updated)
+        val afterSet = service.syncFolder(
+            connection = connection,
+            password = PASSWORD,
+            folderName = "INBOX",
+            sinceUid = 0,
+            knownUidValidity = null,
+            limit = 40,
+            includeFolders = false,
+        ).messages.associateBy { it.uid }
+        assertTrue(batch.all { afterSet[it]?.isSeen == true })
+        assertEquals(false, afterSet[uids.last()]?.isSeen)
+
+        val cleared = service.setFlags(
+            connection = connection,
+            password = PASSWORD,
+            folderName = "INBOX",
+            uids = listOf(batch.first()),
+            flag = Flags.Flag.SEEN,
+            value = false,
+        )
+        assertEquals(setOf(batch.first()), cleared)
+        val afterClear = service.syncFolder(
+            connection = connection,
+            password = PASSWORD,
+            folderName = "INBOX",
+            sinceUid = 0,
+            knownUidValidity = null,
+            limit = 40,
+            includeFolders = false,
+        ).messages.associateBy { it.uid }
+        assertEquals(false, afterClear[batch.first()]?.isSeen)
+        assertEquals(true, afterClear[batch.last()]?.isSeen)
+    }
+
+    @Test
+    fun deletesSeveralMessagesPermanentlyWithoutTouchingOthers() = runBlocking {
+        repeat(3) { index ->
+            service.sendMessage(
+                connection = connection,
+                password = PASSWORD,
+                to = USER,
+                subject = "Удаляемое письмо ${index + 1}",
+                body = "Текст ${index + 1}",
+                inReplyTo = null,
+            )
+        }
+        val initial = service.syncFolder(
+            connection = connection,
+            password = PASSWORD,
+            folderName = "INBOX",
+            sinceUid = 0,
+            knownUidValidity = null,
+            limit = 40,
+            includeFolders = false,
+        )
+        val uids = initial.messages.map { it.uid }
+        assertEquals(3, uids.size)
+        val removed = uids.take(2)
+
+        val deleted = service.deleteMessages(
+            connection = connection,
+            password = PASSWORD,
+            folderName = "INBOX",
+            uids = removed,
+        )
+        assertEquals(2, deleted)
+        val after = service.syncFolder(
+            connection = connection,
+            password = PASSWORD,
+            folderName = "INBOX",
+            sinceUid = 0,
+            knownUidValidity = null,
+            limit = 40,
+            includeFolders = false,
+        )
+        assertEquals(listOf(uids.last()), after.messages.map { it.uid })
+        assertEquals(setOf(uids.last()), after.presentUids)
+        assertEquals(0, service.deleteMessages(connection, PASSWORD, "INBOX", removed))
+    }
+
     companion object {
         private const val USER = "user@example.com"
         private const val PASSWORD = "app-password"

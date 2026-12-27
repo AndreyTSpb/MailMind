@@ -589,6 +589,83 @@ class MailService(
         }
     }
 
+    /**
+     * Пакетно ставит или снимает флаг у нескольких писем одной папки.
+     * Возвращает UID, которые реально нашлись и были обновлены на сервере.
+     */
+    suspend fun setFlags(
+        connection: AccountConnection,
+        password: String,
+        folderName: String,
+        uids: List<Long>,
+        flag: Flags.Flag,
+        value: Boolean,
+    ): Set<Long> = ioOperation {
+        if (uids.isEmpty()) return@ioOperation emptySet()
+        withImap(connection, password) { store ->
+            val folder = store.getFolder(folderName)
+            if (!folder.exists()) throw MailException("Папка «$folderName» не найдена на сервере.")
+            folder.open(Folder.READ_WRITE)
+            try {
+                val uidFolder = folder as? UIDFolder
+                    ?: throw MailException("Сервер не поддерживает UID-адресацию писем.")
+                val flags = Flags().apply { add(flag) }
+                val updated = LinkedHashSet<Long>()
+                for (batch in uids.distinct().chunked(200)) {
+                    val fetched = uidFolder.getMessagesByUID(batch.toLongArray())
+                    val existing = ArrayList<Message>()
+                    val existingUids = ArrayList<Long>()
+                    fetched.forEachIndexed { index, message ->
+                        if (message != null) {
+                            existing += message
+                            existingUids += batch[index]
+                        }
+                    }
+                    if (existing.isNotEmpty()) {
+                        folder.setFlags(existing.toTypedArray(), flags, value)
+                        updated += existingUids
+                    }
+                }
+                updated
+            } finally {
+                runCatching { folder.close(false) }
+            }
+        }
+    }
+
+    /**
+     * Безвозвратно удаляет выбранные UID одной папки: помечает \Deleted и делает
+     * EXPUNGE. Уже отсутствующие на сервере UID пропускаются.
+     */
+    suspend fun deleteMessages(
+        connection: AccountConnection,
+        password: String,
+        folderName: String,
+        uids: List<Long>,
+    ): Int = ioOperation {
+        if (uids.isEmpty()) return@ioOperation 0
+        withImap(connection, password) { store ->
+            val folder = store.getFolder(folderName)
+            if (!folder.exists()) throw MailException("Папка «$folderName» не найдена на сервере.")
+            folder.open(Folder.READ_WRITE)
+            try {
+                val uidFolder = folder as? UIDFolder
+                    ?: throw MailException("Сервер не поддерживает UID-адресацию писем.")
+                val existing = ArrayList<Message>()
+                for (batch in uids.distinct().chunked(200)) {
+                    val fetched = uidFolder.getMessagesByUID(batch.toLongArray())
+                    fetched.forEach { message -> if (message != null) existing += message }
+                }
+                if (existing.isEmpty()) return@withImap 0
+                folder.setFlags(existing.toTypedArray(), Flags(Flags.Flag.DELETED), true)
+                folder.expunge()
+                existing.size
+            } finally {
+                runCatching { folder.close(false) }
+            }
+        }
+    }
+
     suspend fun moveMessage(
         connection: AccountConnection,
         password: String,

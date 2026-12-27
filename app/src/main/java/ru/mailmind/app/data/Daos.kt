@@ -96,6 +96,12 @@ interface FolderDao {
     )
     suspend fun decrementUnread(accountId: Long, folder: String)
 
+    @Query(
+        "UPDATE folders SET unreadCount = MAX(0, unreadCount + :delta) " +
+            "WHERE accountId = :accountId AND name = :folder",
+    )
+    suspend fun adjustUnread(accountId: Long, folder: String, delta: Int)
+
     @Query("DELETE FROM folders WHERE accountId = :accountId")
     suspend fun deleteForAccount(accountId: Long)
 }
@@ -201,6 +207,9 @@ interface MessageDao {
     @Query("UPDATE messages SET isSeen = :seen, isFlagged = :flagged WHERE id = :id")
     suspend fun updateFlags(id: Long, seen: Boolean, flagged: Boolean)
 
+    @Query("UPDATE messages SET isSeen = :seen WHERE id IN (:ids)")
+    suspend fun updateSeen(ids: List<Long>, seen: Boolean)
+
     @Query("UPDATE messages SET folder = :folder, uid = :uid WHERE id = :id")
     suspend fun updateFolderAndUid(id: Long, folder: String, uid: Long)
 
@@ -224,6 +233,9 @@ interface MessageDao {
 
     @Query("DELETE FROM messages WHERE id = :id")
     suspend fun deleteById(id: Long)
+
+    @Query("DELETE FROM messages WHERE id IN (:ids)")
+    suspend fun deleteByIds(ids: List<Long>)
 
     /** Удаляет только устаревшую запись, не задевая письмо, которое уже перенесли в другую папку. */
     @Query("DELETE FROM messages WHERE id = :id AND accountId = :accountId AND folder = :folder")

@@ -41,6 +41,30 @@ class SettingsStore(context: Context, private val secrets: SecretStore) {
     fun autoSort(): Boolean = prefs.getBoolean(KEY_AI_AUTO_SORT, false)
     fun setAutoSort(value: Boolean) = prefs.edit().putBoolean(KEY_AI_AUTO_SORT, value).apply()
 
+    fun saveLastAutoSort(accountId: Long, messageIds: Collection<Long>) {
+        if (accountId <= 0 || messageIds.isEmpty()) return
+        prefs.edit()
+            .putLong(KEY_LAST_AUTO_SORT_ACCOUNT, accountId)
+            .putStringSet(KEY_LAST_AUTO_SORT_IDS, messageIds.map { it.toString() }.toSet())
+            .apply()
+    }
+
+    fun lastAutoSortAccountId(): Long? =
+        prefs.getLong(KEY_LAST_AUTO_SORT_ACCOUNT, -1L).takeIf { it > 0 }
+
+    fun lastAutoSortMessageIds(): Set<Long> =
+        prefs.getStringSet(KEY_LAST_AUTO_SORT_IDS, emptySet())
+            ?.mapNotNull { it.toLongOrNull() }
+            ?.toSet()
+            .orEmpty()
+
+    fun clearLastAutoSort() {
+        prefs.edit()
+            .remove(KEY_LAST_AUTO_SORT_ACCOUNT)
+            .remove(KEY_LAST_AUTO_SORT_IDS)
+            .apply()
+    }
+
     fun backgroundSync(): Boolean = prefs.getBoolean(KEY_BACKGROUND_SYNC, true)
     fun setBackgroundSync(value: Boolean) = prefs.edit().putBoolean(KEY_BACKGROUND_SYNC, value).apply()
     fun folderSeparator(accountId: Long): String? = prefs.getString(folderSeparatorKey(accountId), null)
@@ -181,6 +205,8 @@ class SettingsStore(context: Context, private val secrets: SecretStore) {
         private const val KEY_AI_GIGA_SCOPE = "ai_giga_scope"
         private const val KEY_AI_AUTO_PROCESS = "ai_auto_process"
         private const val KEY_AI_AUTO_SORT = "ai_auto_sort"
+        private const val KEY_LAST_AUTO_SORT_ACCOUNT = "last_auto_sort_account"
+        private const val KEY_LAST_AUTO_SORT_IDS = "last_auto_sort_message_ids"
         private const val KEY_BACKGROUND_SYNC = "background_sync"
         private const val KEY_IDLE_SYNC = "idle_sync_enabled"
         private const val KEY_NOTIFICATIONS = "notifications_enabled"

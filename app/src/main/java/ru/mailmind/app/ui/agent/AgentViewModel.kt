@@ -70,6 +70,14 @@ class AgentViewModel(private val container: AppContainer) : ViewModel() {
     val processing = MutableStateFlow(false)
     val statusMessage = MutableStateFlow<String?>(null)
     val errorMessage = MutableStateFlow<String?>(null)
+    val undoAvailable = MutableStateFlow(hasUndoRecord())
+
+    private fun hasUndoRecord(): Boolean =
+        settings.lastAutoSortAccountId() != null && settings.lastAutoSortMessageIds().isNotEmpty()
+
+    private fun refreshUndoAvailable() {
+        undoAvailable.value = hasUndoRecord()
+    }
 
     private fun sumPerAccount(selector: (Long) -> Flow<Int>): Flow<Int> =
         accountRepository.observeAccounts().flatMapLatest { accounts ->
@@ -85,6 +93,7 @@ class AgentViewModel(private val container: AppContainer) : ViewModel() {
         autoSort.value = settings.autoSort()
         aiActive.value = settings.isAiActive()
         aiModel.value = settings.aiModel()
+        refreshUndoAvailable()
     }
 
     fun setAutoProcess(value: Boolean) {
@@ -139,6 +148,7 @@ class AgentViewModel(private val container: AppContainer) : ViewModel() {
                 errorMessage.value = e.message ?: "Не удалось обработать почту."
             } finally {
                 processing.value = false
+                refreshUndoAvailable()
             }
         }
     }
@@ -175,6 +185,40 @@ class AgentViewModel(private val container: AppContainer) : ViewModel() {
                 errorMessage.value = e.message ?: "Не удалось разложить письма."
             } finally {
                 processing.value = false
+                refreshUndoAvailable()
+            }
+        }
+    }
+
+    /** Возвращает во «Входящие» последнюю партию, перенесённую автосортировкой. */
+    fun undoLastAutoSort() {
+        if (processing.value) return
+        processing.value = true
+        errorMessage.value = null
+        statusMessage.value = null
+        viewModelScope.launch {
+            try {
+                val result = agentRepository.undoLastAutoSort()
+                if (result.error != null) {
+                    statusMessage.value = null
+                    errorMessage.value = result.error
+                } else {
+                    statusMessage.value = when {
+                        result.moved == 0 && result.failed == 0 ->
+                            "Возвращать нечего: эти письма уже не найдены."
+                        result.failed > 0 ->
+                            "Возвращено во «Входящие»: ${result.moved}. Не найдено: ${result.failed}."
+                        else -> "Возвращено во «Входящие»: ${result.moved}."
+                    }
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                statusMessage.value = null
+                errorMessage.value = e.message ?: "Не удалось вернуть письма во «Входящие»."
+            } finally {
+                processing.value = false
+                refreshUndoAvailable()
             }
         }
     }
