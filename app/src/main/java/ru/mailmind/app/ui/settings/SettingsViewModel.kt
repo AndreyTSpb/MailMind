@@ -39,6 +39,11 @@ data class SettingsUiState(
     val idleSync: Boolean = true,
     val notificationsEnabled: Boolean = true,
     val notifyOnlyImportant: Boolean = false,
+    val notificationsGrouped: Boolean = true,
+    val quietHoursEnabled: Boolean = false,
+    val quietStartMinutes: Int = SettingsStore.DEFAULT_QUIET_START,
+    val quietEndMinutes: Int = SettingsStore.DEFAULT_QUIET_END,
+    val accountNotifications: Map<Long, Boolean> = emptyMap(),
     val testing: Boolean = false,
     val saving: Boolean = false,
     val aiStatus: String? = null,
@@ -69,6 +74,19 @@ class SettingsViewModel(private val container: AppContainer) : ViewModel() {
         viewModelScope.launch {
             settings.activeAccountId.collect { loadFolderMapping(it) }
         }
+        viewModelScope.launch {
+            accountRepository.observeAccounts().collect { accounts ->
+                _ui.update { state ->
+                    val updated = accounts.associate { account ->
+                        account.id to (
+                            state.accountNotifications[account.id]
+                                ?: settings.isNotificationsEnabledForAccount(account.id)
+                            )
+                    }
+                    state.copy(accountNotifications = updated)
+                }
+            }
+        }
     }
 
     fun reload() {
@@ -88,6 +106,10 @@ class SettingsViewModel(private val container: AppContainer) : ViewModel() {
                 idleSync = settings.idleSyncEnabled(),
                 notificationsEnabled = settings.notificationsEnabled(),
                 notifyOnlyImportant = settings.notifyOnlyImportant(),
+                notificationsGrouped = settings.notificationsGrouped(),
+                quietHoursEnabled = settings.quietHoursEnabled(),
+                quietStartMinutes = settings.quietStartMinutes(),
+                quietEndMinutes = settings.quietEndMinutes(),
                 aiStatus = null,
                 aiError = null,
             )
@@ -316,6 +338,33 @@ class SettingsViewModel(private val container: AppContainer) : ViewModel() {
     fun setNotifyOnlyImportant(value: Boolean) {
         settings.setNotifyOnlyImportant(value)
         _ui.update { it.copy(notifyOnlyImportant = value) }
+    }
+
+    fun setNotificationsGrouped(value: Boolean) {
+        settings.setNotificationsGrouped(value)
+        _ui.update { it.copy(notificationsGrouped = value) }
+    }
+
+    fun setQuietHoursEnabled(value: Boolean) {
+        settings.setQuietHoursEnabled(value)
+        _ui.update { it.copy(quietHoursEnabled = value) }
+    }
+
+    fun setQuietStartMinutes(minutes: Int) {
+        settings.setQuietStartMinutes(minutes)
+        _ui.update { it.copy(quietStartMinutes = settings.quietStartMinutes()) }
+    }
+
+    fun setQuietEndMinutes(minutes: Int) {
+        settings.setQuietEndMinutes(minutes)
+        _ui.update { it.copy(quietEndMinutes = settings.quietEndMinutes()) }
+    }
+
+    fun setAccountNotificationsEnabled(accountId: Long, enabled: Boolean) {
+        settings.setNotificationsEnabledForAccount(accountId, enabled)
+        _ui.update {
+            it.copy(accountNotifications = it.accountNotifications + (accountId to enabled))
+        }
     }
 
     fun testNotification() {

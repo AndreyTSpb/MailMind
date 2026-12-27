@@ -32,25 +32,61 @@ class MailNotifier(private val context: Context) {
      * По умолчанию уведомляет о каждом новом непрочитанном письме. Режим
      * onlyImportant оставляет только письма с оценкой важности ИИ не ниже 70.
      */
-    fun notifyNewMessages(messages: List<MessageEntity>, onlyImportant: Boolean) {
+    fun notifyNewMessages(
+        messages: List<MessageEntity>,
+        onlyImportant: Boolean,
+        grouped: Boolean = true,
+        accountId: Long = 0L,
+        accountName: String? = null,
+    ) {
         val fresh = NotificationPolicy.select(messages, onlyImportant)
         if (fresh.isEmpty()) return
         if (notificationProblem() != null) return
+        if (grouped) {
+            showGrouped(fresh, onlyImportant, accountId, accountName)
+        } else {
+            fresh.forEach { message -> showIndividual(message, accountName) }
+        }
+    }
 
+    private fun showGrouped(
+        fresh: List<MessageEntity>,
+        onlyImportant: Boolean,
+        accountId: Long,
+        accountName: String?,
+    ) {
         val lines = fresh.take(4).joinToString("\n") { message ->
             val sender = message.fromName.ifBlank { message.fromAddress }
             "$sender: ${message.subject.ifBlank { "(без темы)" }}"
         }
         val first = fresh.first()
         val sender = first.fromName.ifBlank { first.fromAddress }.ifBlank { "Неизвестный отправитель" }
-        val builder = NotificationCompat.Builder(context, CHANNEL_ID)
-            .setSmallIcon(R.drawable.ic_stat_mail)
-            .setContentTitle(NotificationPolicy.title(fresh.size, onlyImportant))
+        val builder = baseBuilder(NotificationPolicy.title(fresh.size, onlyImportant), accountName)
             .setContentText("$sender: ${first.subject.ifBlank { "(без темы)" }}")
             .setStyle(NotificationCompat.BigTextStyle().bigText(lines))
+        safeNotify(groupNotificationId(accountId), builder)
+    }
+
+    private fun showIndividual(message: MessageEntity, accountName: String?) {
+        val sender = message.fromName.ifBlank { message.fromAddress }.ifBlank { "Неизвестный отправитель" }
+        val subject = message.subject.ifBlank { "(без темы)" }
+        val builder = baseBuilder(sender, accountName)
+            .setContentText(subject)
+            .setStyle(NotificationCompat.BigTextStyle().bigText("$sender: $subject"))
+        val id = INDIVIDUAL_NOTIFICATION_BASE + message.id.toInt()
+        safeNotify(id, builder)
+    }
+
+    private fun baseBuilder(title: String, accountName: String?): NotificationCompat.Builder {
+        val builder = NotificationCompat.Builder(context, CHANNEL_ID)
+            .setSmallIcon(R.drawable.ic_stat_mail)
+            .setContentTitle(title)
             .setAutoCancel(true)
             .setPriority(NotificationCompat.PRIORITY_HIGH)
             .setCategory(NotificationCompat.CATEGORY_EMAIL)
+        if (!accountName.isNullOrBlank()) {
+            builder.setSubText(accountName)
+        }
         launcherIntent()?.let { intent ->
             val pending = PendingIntent.getActivity(
                 context,
@@ -60,12 +96,19 @@ class MailNotifier(private val context: Context) {
             )
             builder.setContentIntent(pending)
         }
+        return builder
+    }
+
+    private fun safeNotify(id: Int, builder: NotificationCompat.Builder) {
         try {
-            NotificationManagerCompat.from(context).notify(NOTIFICATION_ID, builder.build())
+            NotificationManagerCompat.from(context).notify(id, builder.build())
         } catch (_: SecurityException) {
             // Разрешение могли отозвать между проверкой и показом.
         }
     }
+
+    private fun groupNotificationId(accountId: Long): Int =
+        if (accountId > 0) SUMMARY_NOTIFICATION_BASE + (accountId % 8000).toInt() else NOTIFICATION_ID
 
     /** Проверка, что Android действительно разрешает показать уведомление. */
     fun notificationProblem(): String? {
@@ -130,5 +173,7 @@ class MailNotifier(private val context: Context) {
         const val CHANNEL_ID = "important_mail"
         const val NOTIFICATION_ID = 1001
         const val TEST_NOTIFICATION_ID = 1003
+        private const val SUMMARY_NOTIFICATION_BASE = 1100
+        private const val INDIVIDUAL_NOTIFICATION_BASE = 100_000
     }
 }

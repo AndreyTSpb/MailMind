@@ -3,6 +3,7 @@
 package ru.mailmind.app.ui.settings
 
 import android.Manifest
+import android.app.TimePickerDialog
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
@@ -36,6 +37,7 @@ import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -79,10 +81,16 @@ import ru.mailmind.app.ui.LabeledSwitchRow
 import ru.mailmind.app.ui.SectionHeader
 import ru.mailmind.app.ui.formatLastSync
 
+private fun formatQuietTime(minutes: Int): String {
+    val normalized = Math.floorMod(minutes, 24 * 60)
+    return "%02d:%02d".format(normalized / 60, normalized % 60)
+}
+
 @Composable
 fun SettingsScreen(
     viewModel: SettingsViewModel,
     onAddAccount: () -> Unit,
+    onOpenDiagnostics: () -> Unit,
 ) {
     val accounts by viewModel.accounts.collectAsStateWithLifecycle()
     val activeAccountId by viewModel.activeAccountId.collectAsStateWithLifecycle()
@@ -505,6 +513,90 @@ fun SettingsScreen(
                             checked = ui.notifyOnlyImportant,
                             onCheckedChange = viewModel::setNotifyOnlyImportant,
                         )
+                        LabeledSwitchRow(
+                            title = "Группировать уведомления",
+                            subtitle = "Одно сводное уведомление на несколько новых писем. " +
+                                "Если выключить, каждое письмо придёт отдельным уведомлением.",
+                            checked = ui.notificationsGrouped,
+                            onCheckedChange = viewModel::setNotificationsGrouped,
+                        )
+                        LabeledSwitchRow(
+                            title = "Тихие часы",
+                            subtitle = "Не показывать уведомления в выбранный интервал. " +
+                                "Письма при этом продолжат приходить в ящик.",
+                            checked = ui.quietHoursEnabled,
+                            onCheckedChange = viewModel::setQuietHoursEnabled,
+                        )
+                        if (ui.quietHoursEnabled) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                OutlinedButton(
+                                    onClick = {
+                                        TimePickerDialog(
+                                            context,
+                                            { _, hour, minute ->
+                                                viewModel.setQuietStartMinutes(hour * 60 + minute)
+                                            },
+                                            ui.quietStartMinutes / 60,
+                                            ui.quietStartMinutes % 60,
+                                            true,
+                                        ).show()
+                                    },
+                                    modifier = Modifier.weight(1f),
+                                ) {
+                                    Text("С ${formatQuietTime(ui.quietStartMinutes)}")
+                                }
+                                OutlinedButton(
+                                    onClick = {
+                                        TimePickerDialog(
+                                            context,
+                                            { _, hour, minute ->
+                                                viewModel.setQuietEndMinutes(hour * 60 + minute)
+                                            },
+                                            ui.quietEndMinutes / 60,
+                                            ui.quietEndMinutes % 60,
+                                            true,
+                                        ).show()
+                                    },
+                                    modifier = Modifier.weight(1f),
+                                ) {
+                                    Text("До ${formatQuietTime(ui.quietEndMinutes)}")
+                                }
+                            }
+                            Text(
+                                text = "Тихие часы действуют по местному времени; интервал может " +
+                                    "переходить через полночь.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.padding(bottom = 4.dp),
+                            )
+                        }
+                        if (accounts.isNotEmpty()) {
+                            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                            Text(
+                                text = "Уведомления по ящикам",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.padding(top = 6.dp, bottom = 2.dp),
+                            )
+                            accounts.forEach { account ->
+                                val accountEnabled = ui.accountNotifications[account.id] ?: true
+                                LabeledSwitchRow(
+                                    title = account.email,
+                                    subtitle = if (accountEnabled) {
+                                        "Уведомления для ящика включены."
+                                    } else {
+                                        "Уведомления для ящика выключены."
+                                    },
+                                    checked = accountEnabled,
+                                    onCheckedChange = { enabled ->
+                                        viewModel.setAccountNotificationsEnabled(account.id, enabled)
+                                    },
+                                )
+                            }
+                        }
                     }
                     if (
                         ui.notificationsEnabled &&
@@ -562,6 +654,13 @@ fun SettingsScreen(
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
+                    OutlinedButton(
+                        onClick = onOpenDiagnostics,
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(12.dp),
+                    ) {
+                        Text("Диагностика")
+                    }
                 }
             }
         }

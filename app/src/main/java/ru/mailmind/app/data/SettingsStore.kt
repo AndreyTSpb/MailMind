@@ -65,6 +65,33 @@ class SettingsStore(context: Context, private val secrets: SecretStore) {
             .apply()
     }
 
+    fun notificationsGrouped(): Boolean = prefs.getBoolean(KEY_NOTIFICATIONS_GROUPED, true)
+    fun setNotificationsGrouped(value: Boolean) =
+        prefs.edit().putBoolean(KEY_NOTIFICATIONS_GROUPED, value).apply()
+
+    fun quietHoursEnabled(): Boolean = prefs.getBoolean(KEY_QUIET_HOURS_ENABLED, false)
+    fun setQuietHoursEnabled(value: Boolean) =
+        prefs.edit().putBoolean(KEY_QUIET_HOURS_ENABLED, value).apply()
+
+    fun quietStartMinutes(): Int = prefs.getInt(KEY_QUIET_START_MINUTES, DEFAULT_QUIET_START)
+    fun setQuietStartMinutes(minutes: Int) =
+        prefs.edit().putInt(KEY_QUIET_START_MINUTES, minutes.coerceIn(0, 1439)).apply()
+
+    fun quietEndMinutes(): Int = prefs.getInt(KEY_QUIET_END_MINUTES, DEFAULT_QUIET_END)
+    fun setQuietEndMinutes(minutes: Int) =
+        prefs.edit().putInt(KEY_QUIET_END_MINUTES, minutes.coerceIn(0, 1439)).apply()
+
+    fun isNotificationsEnabledForAccount(accountId: Long): Boolean =
+        accountId.toString() !in prefs.getStringSet(KEY_NOTIFICATION_MUTED_ACCOUNTS, emptySet()).orEmpty()
+
+    fun setNotificationsEnabledForAccount(accountId: Long, enabled: Boolean) {
+        val muted = prefs.getStringSet(KEY_NOTIFICATION_MUTED_ACCOUNTS, emptySet())
+            .orEmpty()
+            .toMutableSet()
+        if (enabled) muted -= accountId.toString() else muted += accountId.toString()
+        prefs.edit().putStringSet(KEY_NOTIFICATION_MUTED_ACCOUNTS, muted).apply()
+    }
+
     fun backgroundSync(): Boolean = prefs.getBoolean(KEY_BACKGROUND_SYNC, true)
     fun setBackgroundSync(value: Boolean) = prefs.edit().putBoolean(KEY_BACKGROUND_SYNC, value).apply()
     fun folderSeparator(accountId: Long): String? = prefs.getString(folderSeparatorKey(accountId), null)
@@ -211,6 +238,13 @@ class SettingsStore(context: Context, private val secrets: SecretStore) {
         private const val KEY_IDLE_SYNC = "idle_sync_enabled"
         private const val KEY_NOTIFICATIONS = "notifications_enabled"
         private const val KEY_NOTIFY_ONLY_IMPORTANT = "notify_only_important"
+        private const val KEY_NOTIFICATIONS_GROUPED = "notifications_grouped"
+        private const val KEY_QUIET_HOURS_ENABLED = "quiet_hours_enabled"
+        private const val KEY_QUIET_START_MINUTES = "quiet_start_minutes"
+        private const val KEY_QUIET_END_MINUTES = "quiet_end_minutes"
+        private const val KEY_NOTIFICATION_MUTED_ACCOUNTS = "notification_muted_accounts"
         private const val KEY_NOTIFICATION_ASKED = "notification_permission_asked"
+        const val DEFAULT_QUIET_START = 23 * 60
+        const val DEFAULT_QUIET_END = 8 * 60
     }
 }

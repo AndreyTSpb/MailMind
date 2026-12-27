@@ -4,6 +4,8 @@ import kotlinx.coroutines.CancellationException
 import ru.mailmind.app.data.MessageDao
 import ru.mailmind.app.data.SettingsStore
 import ru.mailmind.app.notifications.MailNotifier
+import ru.mailmind.app.notifications.NotificationPolicy
+import java.util.Calendar
 
 data class SyncReport(
     val newCount: Int,
@@ -35,11 +37,28 @@ class SyncCoordinator(
             folderName = folderName,
             includeFolders = includeFolders,
         )
-        val shouldNotify = notify && settings.notificationsEnabled() && outcome.newMessages.isNotEmpty()
+        val account = accountRepository.getAccount(accountId)
+        val accountName = account?.email
+        val nowMinutes = Calendar.getInstance().let { it.get(Calendar.HOUR_OF_DAY) * 60 + it.get(Calendar.MINUTE) }
+        val quiet = settings.quietHoursEnabled() && NotificationPolicy.isQuietNow(
+            nowMinutes = nowMinutes,
+            startMinutes = settings.quietStartMinutes(),
+            endMinutes = settings.quietEndMinutes(),
+        )
+        val shouldNotify = notify && settings.notificationsEnabled() &&
+            settings.isNotificationsEnabledForAccount(accountId) && !quiet &&
+            outcome.newMessages.isNotEmpty()
         val onlyImportant = settings.notifyOnlyImportant()
+        val grouped = settings.notificationsGrouped()
         if (shouldNotify && !onlyImportant) {
             // Не ждём ИИ: уведомление о новом письме должно прийти сразу.
-            notifier.notifyNewMessages(outcome.newMessages, onlyImportant = false)
+            notifier.notifyNewMessages(
+                messages = outcome.newMessages,
+                onlyImportant = false,
+                grouped = grouped,
+                accountId = accountId,
+                accountName = accountName,
+            )
         }
         var agentProcessed = 0
         var agentMoved = 0
@@ -58,7 +77,13 @@ class SyncCoordinator(
         }
         if (shouldNotify && onlyImportant) {
             val fresh = messageDao.getByIds(outcome.newMessages.map { it.id })
-            notifier.notifyNewMessages(fresh, onlyImportant = true)
+            notifier.notifyNewMessages(
+                messages = fresh,
+                onlyImportant = true,
+                grouped = grouped,
+                accountId = accountId,
+                accountName = accountName,
+            )
         }
         return SyncReport(
             newCount = outcome.newMessages.size,

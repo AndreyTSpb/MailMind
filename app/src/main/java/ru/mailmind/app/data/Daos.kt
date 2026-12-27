@@ -198,6 +198,12 @@ interface MessageDao {
     )
     suspend fun countInFolder(accountId: Long, folder: String): Int
 
+    @Query("SELECT COUNT(*) FROM messages WHERE accountId = :accountId")
+    suspend fun countForAccount(accountId: Long): Int
+
+    @Query("SELECT COUNT(*) FROM messages WHERE accountId = :accountId AND isSeen = 0")
+    suspend fun countUnreadForAccount(accountId: Long): Int
+
     @Insert(onConflict = OnConflictStrategy.ABORT)
     suspend fun insert(message: MessageEntity): Long
 

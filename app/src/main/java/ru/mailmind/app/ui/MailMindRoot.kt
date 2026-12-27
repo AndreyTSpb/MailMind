@@ -73,6 +73,16 @@ fun MailMindRoot() {
                 onOpenMessage = { id -> navController.navigate("message/$id") },
                 onCompose = { navController.navigate("compose") },
                 onEditDraft = { id -> navController.navigate("draft/$id") },
+                onOpenDiagnostics = { navController.navigate("diagnostics") },
+            )
+        }
+        composable("diagnostics") {
+            val diagnosticsViewModel: DiagnosticsViewModel = viewModel(
+                factory = viewModelFactory { DiagnosticsViewModel(container) },
+            )
+            DiagnosticsScreen(
+                viewModel = diagnosticsViewModel,
+                onBack = { navController.popBackStack() },
             )
         }
         composable("addAccount") {
@@ -150,6 +160,7 @@ private fun HomeRoute(
     onOpenMessage: (Long) -> Unit,
     onCompose: () -> Unit,
     onEditDraft: (Long) -> Unit,
+    onOpenDiagnostics: () -> Unit,
 ) {
     val context = LocalContext.current
     val homeViewModel: HomeViewModel = viewModel(factory = viewModelFactory { HomeViewModel(container) })
@@ -193,6 +204,7 @@ private fun HomeRoute(
             onOpenMessage = onOpenMessage,
             onCompose = onCompose,
             onEditDraft = onEditDraft,
+            onOpenDiagnostics = onOpenDiagnostics,
         )
     }
 }
@@ -204,6 +216,7 @@ private fun MainTabs(
     onOpenMessage: (Long) -> Unit,
     onCompose: () -> Unit,
     onEditDraft: (Long) -> Unit,
+    onOpenDiagnostics: () -> Unit,
 ) {
     var selectedTab by rememberSaveable { mutableIntStateOf(0) }
     val mailViewModel: MailViewModel = viewModel(factory = viewModelFactory { MailViewModel(container) })
@@ -267,6 +280,7 @@ private fun MainTabs(
                 else -> SettingsScreen(
                     viewModel = settingsViewModel,
                     onAddAccount = onAddAccount,
+                    onOpenDiagnostics = onOpenDiagnostics,
                 )
             }
         }
